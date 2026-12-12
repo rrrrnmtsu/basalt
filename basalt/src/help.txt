@@ -206,12 +206,37 @@ INTERFACE
       WARNING: Edit mode key mappings cannot be modified through configuration.
 
       SUPPORTED OPERATIONS:
-        • Character insertion
+        • Character insertion, including pasted text
         • Character deletion (backspace and delete)
-        • Navigation (arrow keys, word jumping)
+        • Navigation (arrow keys, word jumping, page and document jumps)
         • Newline insertion (Enter)
+        • Selection, clipboard copy/cut/paste and undo/redo (vim_mode = false)
 
-      EDITING COMMANDS
+      EDITING COMMANDS (vim_mode = false)
+
+        ‹Shift+Arrows›           Extend the selection
+        ‹Shift+Home› ‹Shift+End› Select to line start / end
+        ‹Ctrl+L›                 Select all
+        ‹Ctrl+C›                 Copy selection to clipboard
+        ‹Ctrl+X›                 Cut selection (or current line) to clipboard
+        ‹Ctrl+V›                 Paste from clipboard
+        ‹Ctrl+Z›                 Undo
+        ‹Ctrl+Y› ‹Ctrl+Shift+Z›  Redo
+        ‹Ctrl+S›                 Save note
+        ‹Ctrl+A› ‹Ctrl+E›        Move to line start / end
+        ‹Home› ‹End›             Move to line start / end
+        ‹Ctrl+Home› ‹Ctrl+End›   Move to document start / end
+        ‹Ctrl+← →› ‹Alt+← →›     Move by word (also ‹Alt+B› / ‹Alt+F›)
+        ‹PageUp› ‹PageDown›      Move by a screen
+        ‹Backspace›              Delete character before cursor (or selection)
+        ‹Delete›                 Delete character after cursor (or selection)
+        ‹Enter›                  Insert newline
+        ‹Ctrl+K›                 Cut to end of line (to clipboard)
+        ‹Esc›                    Clear the selection, then exit edit mode
+
+        Typing, Enter and Backspace replace or remove the selection.
+
+      EDITING COMMANDS (vim insert mode)
 
         ‹Backspace›              Delete character before cursor
         ‹Delete›                 Delete character after cursor
@@ -219,7 +244,7 @@ INTERFACE
         ‹Ctrl+K›                 Cut to end of line (to clipboard)
         ‹Ctrl+X›                 Save note
         ‹Ctrl+E›                 Toggle to read mode
-        ‹Esc›                    Exit edit mode
+        ‹Esc›                    Exit insert mode
 
       LINK COMPLETION
 

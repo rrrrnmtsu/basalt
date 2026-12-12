@@ -2,6 +2,8 @@ pub mod ast;
 mod cursor;
 pub mod editor;
 pub(crate) mod highlight;
+mod modeless;
+mod mouse;
 pub mod parser;
 mod render;
 mod rich_text;
@@ -101,6 +103,49 @@ pub enum Message {
     PasteBefore,
     Undo,
     Redo,
+    /// Extends the selection with the wrapped cursor motion (Shift+motion in
+    /// the modeless editor).
+    Select(Box<Message>),
+    SelectAll,
+    /// Copies the selection to the system clipboard.
+    Copy,
+    /// Cuts the selection (or, without one, the current line) to the system
+    /// clipboard.
+    Cut,
+    /// Inserts the system clipboard at the cursor, replacing the selection.
+    PasteClipboard,
+    /// Inserts a whole string at the cursor, replacing the selection, as one
+    /// undo step. Used for bracketed paste.
+    InsertText(String),
+    PageUp,
+    PageDown,
+    /// Terminal cell (absolute coordinates) clicked: moves the cursor there.
+    MouseClick {
+        col: u16,
+        row: u16,
+    },
+    /// Mouse dragged to a cell: extends the selection from the last click.
+    MouseDrag {
+        col: u16,
+        row: u16,
+    },
+    /// Selects the word under the cell.
+    MouseDoubleClick {
+        col: u16,
+        row: u16,
+    },
+    /// Selects the line under the cell.
+    MouseTripleClick {
+        col: u16,
+        row: u16,
+    },
+    /// Scrolls the view by rows (negative is up) without moving the cursor.
+    MouseScroll(i32),
+    /// Follows the link under the cell, if any.
+    MouseFollowLink {
+        col: u16,
+        row: u16,
+    },
 }
 
 fn offset(state: &NoteEditorState) -> usize {
@@ -297,8 +342,73 @@ fn motion_to<'a>(state: &mut NoteEditorState, offset: usize) -> Option<AppMessag
     select_at_cursor(state)
 }
 
+fn mouse<'a>(message: &Message, state: &mut NoteEditorState) -> Option<Option<AppMessage<'a>>> {
+    let result = match *message {
+        Message::MouseClick { col, row } => {
+            if !state.click(col, row) {
+                return Some(None);
+            }
+            if state.vim_mode() && state.is_editing() && !state.insert_mode() {
+                let target = motion::clamp_cursor(&state.content, offset(state));
+                state.jump_to_offset(target);
+            }
+            select_at_cursor(state)
+        }
+        Message::MouseDrag { col, row } => {
+            state.drag_to(col, row);
+            None
+        }
+        Message::MouseDoubleClick { col, row } => {
+            state.select_word_at(col, row);
+            None
+        }
+        Message::MouseTripleClick { col, row } => {
+            state.select_line_at(col, row);
+            None
+        }
+        Message::MouseScroll(delta) => {
+            state.scroll_lines(delta);
+            None
+        }
+        Message::MouseFollowLink { col, row } => {
+            state.link_at(col, row).map(AppMessage::FollowLink)
+        }
+        _ => return None,
+    };
+    Some(result)
+}
+
+/// Inserts `text` at the cursor, replacing the selection, as one undo step.
+fn insert_text<'a>(state: &mut NoteEditorState, text: &str) -> Option<AppMessage<'a>> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let range = state
+        .selection_range()
+        .unwrap_or_else(|| offset(state)..offset(state));
+    if text.is_empty() && range.is_empty() {
+        return None;
+    }
+    state.clear_selection();
+    state.break_edit_group();
+    state.splice(range, &text);
+    Some(content_update(state))
+}
+
 // FIXME: Add resize message to handle resize related updates like cursor positioning
 pub fn update<'a>(
+    message: Message,
+    screen_size: Size,
+    state: &mut NoteEditorState,
+) -> Option<AppMessage<'a>> {
+    if let Some(result) = mouse(&message, state) {
+        return result;
+    }
+    if state.is_editing() && state.insert_mode() && !state.vim_mode() {
+        return modeless::update(message, screen_size, state);
+    }
+    update_core(message, screen_size, state)
+}
+
+fn update_core<'a>(
     message: Message,
     screen_size: Size,
     state: &mut NoteEditorState,
@@ -329,12 +439,7 @@ pub fn update<'a>(
         Message::CursorRight
             if state.insert_mode() && state.live_content()[offset(state)..].starts_with('\n') =>
         {
-            let before = offset(state);
-            state.cursor_down(1);
-            if offset(state) != before {
-                let target = motion::line_start(&state.live_content(), offset(state));
-                state.jump_to_offset(target);
-            }
+            wrap_right(state);
         }
         Message::CursorLeft => {
             let count = state.take_count().unwrap_or(1);
@@ -462,7 +567,8 @@ pub fn update<'a>(
             Message::Delete => {
                 state.delete_char();
             }
-            Message::DeleteForward => delete_forward(state, screen_size),
+            Message::DeleteForward => delete_forward(state),
+            Message::InsertText(text) => return insert_text(state, &text),
             Message::Save => {
                 let cursor = offset(state);
                 state.exit_insert();
@@ -483,7 +589,7 @@ pub fn update<'a>(
                 if text.is_empty() {
                     return None;
                 }
-                (0..text.chars().count()).for_each(|_| delete_forward(state, screen_size));
+                (0..text.chars().count()).for_each(|_| delete_forward(state));
                 state.set_register(text.clone(), false);
                 return Some(AppMessage::CopyToClipboard(text));
             }
@@ -777,9 +883,23 @@ pub fn update<'a>(
     None
 }
 
-fn delete_forward(state: &mut NoteEditorState, screen_size: Size) {
+/// Insert-mode right motion across a line end: lands on the next line's start.
+fn wrap_right(state: &mut NoteEditorState) {
     let before = offset(state);
-    update(Message::CursorRight, screen_size, state);
+    state.cursor_down(1);
+    if offset(state) != before {
+        let target = motion::line_start(&state.live_content(), offset(state));
+        state.jump_to_offset(target);
+    }
+}
+
+fn delete_forward(state: &mut NoteEditorState) {
+    let before = offset(state);
+    if state.live_content()[before..].starts_with('\n') {
+        wrap_right(state);
+    } else {
+        state.cursor_right(1);
+    }
     if offset(state) > before {
         state.delete_char();
     }
@@ -811,6 +931,61 @@ pub fn handle_editing_event(key: KeyEvent) -> Option<Message> {
         }
         _ => Some(Message::KeyEvent(key)),
     }
+}
+
+/// Key bindings of the modeless (non-vim) editor: GUI-style shortcuts with
+/// Shift extending the selection. Vim insert mode keeps
+/// [`handle_editing_event`], whose Ctrl+X saves and Ctrl+E toggles the view.
+pub fn handle_modeless_editing_event(key: KeyEvent) -> Option<Message> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    let motion = match key.code {
+        KeyCode::Up => Some(Message::CursorUp),
+        KeyCode::Down => Some(Message::CursorDown),
+        KeyCode::Left if ctrl || alt => Some(Message::CursorWordBackward),
+        KeyCode::Right if ctrl || alt => Some(Message::CursorWordForward),
+        KeyCode::Left => Some(Message::CursorLeft),
+        KeyCode::Right => Some(Message::CursorRight),
+        KeyCode::Home if ctrl => Some(Message::CursorDocStart),
+        KeyCode::End if ctrl => Some(Message::CursorDocEnd),
+        KeyCode::Home => Some(Message::CursorLineStart),
+        KeyCode::End => Some(Message::CursorLineEnd),
+        KeyCode::PageUp => Some(Message::PageUp),
+        KeyCode::PageDown => Some(Message::PageDown),
+        _ => None,
+    };
+    if let Some(motion) = motion {
+        return Some(match shift {
+            true => Message::Select(Box::new(motion)),
+            false => motion,
+        });
+    }
+
+    let message = match key.code {
+        KeyCode::Char(c) if ctrl && !alt => match c.to_ascii_lowercase() {
+            'z' if shift || c.is_ascii_uppercase() => Message::Redo,
+            'z' => Message::Undo,
+            'y' => Message::Redo,
+            's' => Message::Save,
+            'c' => Message::Copy,
+            'x' => Message::Cut,
+            'v' => Message::PasteClipboard,
+            'l' => Message::SelectAll,
+            'a' => Message::CursorLineStart,
+            'e' => Message::CursorLineEnd,
+            'k' => Message::CutToLineEnd,
+            _ => Message::KeyEvent(key),
+        },
+        KeyCode::Char('f') if alt => Message::CursorWordForward,
+        KeyCode::Char('b') if alt => Message::CursorWordBackward,
+        KeyCode::Esc => Message::Exit,
+        KeyCode::Backspace => Message::Delete,
+        KeyCode::Delete => Message::DeleteForward,
+        _ => Message::KeyEvent(key),
+    };
+    Some(message)
 }
 
 #[cfg(test)]
@@ -1163,30 +1338,437 @@ mod tests {
     }
 
     #[test]
-    fn insert_mode_ctrl_x_saves_and_keeps_editing() {
+    fn modeless_ctrl_s_saves_and_keeps_editing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("note.md");
         std::fs::write(&path, "ab\n").unwrap();
         let mut state = NoteEditorState::new("ab\n", "note", &path, &Symbols::unicode());
         state.resize_viewport(Size::new(40, 10));
         state.set_view(View::Edit(EditMode::Source));
-        state.set_insert_mode(true);
         let size = Size::new(40, 10);
-        let ctrl_x = || {
-            handle_editing_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)).unwrap()
-        };
-        let key = |c| Message::KeyEvent(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
 
         update(Message::CursorRight, size, &mut state);
-        update(key('x'), size, &mut state);
-        update(ctrl_x(), size, &mut state);
+        type_text(&mut state, "x");
+        press(&mut state, KeyCode::Char('s'), KeyModifiers::CONTROL);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "axb\n");
         assert!(state.insert_mode());
         assert_eq!(state.cursor.source_offset(), 2);
 
-        update(key('y'), size, &mut state);
-        update(ctrl_x(), size, &mut state);
+        type_text(&mut state, "y");
+        press(&mut state, KeyCode::Char('s'), KeyModifiers::CONTROL);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "axyb\n");
+    }
+
+    #[test]
+    fn vim_insert_keeps_ctrl_x_save_and_ctrl_e_toggle() {
+        let ctrl = |c| handle_editing_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        assert_eq!(ctrl('x'), Some(Message::Save));
+        assert_eq!(ctrl('e'), Some(Message::ToggleView));
+    }
+
+    fn modeless_state(content: &str) -> NoteEditorState<'static> {
+        let mut state =
+            NoteEditorState::new(content, "test", Path::new("test.md"), &Symbols::unicode());
+        state.resize_viewport(Size::new(40, 10));
+        state.set_view(View::Edit(EditMode::Source));
+        state
+    }
+
+    fn press(
+        state: &mut NoteEditorState,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+    ) -> Option<AppMessage<'static>> {
+        let message = handle_modeless_editing_event(KeyEvent::new(code, modifiers)).unwrap();
+        update(message, Size::new(40, 10), state)
+    }
+
+    fn type_text(state: &mut NoteEditorState, text: &str) {
+        for c in text.chars() {
+            let code = match c {
+                '\n' => KeyCode::Enter,
+                c => KeyCode::Char(c),
+            };
+            press(state, code, KeyModifiers::NONE);
+        }
+    }
+
+    fn shift(state: &mut NoteEditorState, code: KeyCode, times: usize) {
+        for _ in 0..times {
+            press(state, code, KeyModifiers::SHIFT);
+        }
+    }
+
+    #[test]
+    fn modeless_edit_view_is_ready_for_typing() {
+        let mut state = modeless_state("ab\n");
+        state.set_editor_enabled(true);
+        assert!(state.insert_mode());
+
+        update(Message::ReadView, Size::new(40, 10), &mut state);
+        update(Message::ToggleView, Size::new(40, 10), &mut state);
+        type_text(&mut state, "x");
+        assert_eq!(state.live_content(), "xab\n");
+    }
+
+    #[test]
+    fn shift_arrows_extend_a_selection() {
+        let mut state = modeless_state("hello world\n");
+        shift(&mut state, KeyCode::Right, 5);
+        assert_eq!(state.selected_text().as_deref(), Some("hello"));
+
+        shift(&mut state, KeyCode::Left, 2);
+        assert_eq!(state.selected_text().as_deref(), Some("hel"));
+
+        press(
+            &mut state,
+            KeyCode::Right,
+            KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+        );
+        assert_eq!(state.selected_text().as_deref(), Some("hello "));
+
+        press(&mut state, KeyCode::End, KeyModifiers::SHIFT);
+        assert_eq!(state.selected_text().as_deref(), Some("hello world"));
+    }
+
+    #[test]
+    fn shift_up_and_down_select_across_lines() {
+        let mut state = modeless_state("abc\ndef\nghi\n");
+        update(Message::CursorRight, Size::new(40, 10), &mut state);
+        shift(&mut state, KeyCode::Down, 2);
+        assert_eq!(state.selected_text().as_deref(), Some("bc\ndef\ng"));
+
+        shift(&mut state, KeyCode::Up, 1);
+        assert_eq!(state.selected_text().as_deref(), Some("bc\nd"));
+    }
+
+    #[test]
+    fn plain_arrows_collapse_the_selection_to_its_edge() {
+        let mut state = modeless_state("hello world\n");
+        shift(&mut state, KeyCode::Right, 5);
+        press(&mut state, KeyCode::Left, KeyModifiers::NONE);
+        assert!(!state.is_selecting());
+        assert_eq!(state.cursor.source_offset(), 0);
+
+        shift(&mut state, KeyCode::Right, 5);
+        press(&mut state, KeyCode::Right, KeyModifiers::NONE);
+        assert_eq!(state.cursor.source_offset(), 5);
+    }
+
+    #[test]
+    fn typing_over_a_selection_replaces_it() {
+        let mut state = modeless_state("hello world\n");
+        shift(&mut state, KeyCode::Right, 5);
+        type_text(&mut state, "bye");
+        assert_eq!(state.live_content(), "bye world\n");
+        assert!(!state.is_selecting());
+
+        press(&mut state, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(
+            state.live_content(),
+            "hello world\n",
+            "replacing and the typing after it undo together"
+        );
+    }
+
+    #[test]
+    fn backspace_and_delete_remove_the_selection() {
+        for key in [KeyCode::Backspace, KeyCode::Delete] {
+            let mut state = modeless_state("hello world\n");
+            update(Message::CursorWordForward, Size::new(40, 10), &mut state);
+            shift(&mut state, KeyCode::Right, 5);
+            press(&mut state, key, KeyModifiers::NONE);
+            assert_eq!(state.live_content(), "hello \n", "{key:?}");
+        }
+    }
+
+    #[test]
+    fn enter_replaces_the_selection_with_a_newline() {
+        let mut state = modeless_state("ab cd\n");
+        update(Message::CursorRight, Size::new(40, 10), &mut state);
+        update(Message::CursorRight, Size::new(40, 10), &mut state);
+        shift(&mut state, KeyCode::Right, 1);
+        press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(state.live_content(), "ab\ncd\n");
+    }
+
+    #[test]
+    fn undo_restores_text_after_plain_typing() {
+        let mut state = modeless_state("ab\n");
+        type_text(&mut state, "xyz");
+        assert_eq!(state.live_content(), "xyzab\n");
+
+        press(&mut state, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(state.live_content(), "ab\n");
+        assert_eq!(state.cursor.source_offset(), 0);
+
+        press(&mut state, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(state.live_content(), "xyzab\n");
+
+        press(&mut state, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        press(
+            &mut state,
+            KeyCode::Char('Z'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert_eq!(state.live_content(), "xyzab\n", "ctrl+shift+z redoes too");
+    }
+
+    #[test]
+    fn undo_steps_back_one_typed_word_at_a_time() {
+        let mut state = modeless_state("");
+        type_text(&mut state, "hello world\nnext");
+        let undo = |state: &mut NoteEditorState| {
+            press(state, KeyCode::Char('z'), KeyModifiers::CONTROL);
+            state.live_content().into_owned()
+        };
+
+        assert_eq!(undo(&mut state), "hello world");
+        assert_eq!(undo(&mut state), "hello");
+        assert_eq!(undo(&mut state), "");
+    }
+
+    #[test]
+    fn a_cursor_move_starts_a_new_undo_step() {
+        let mut state = modeless_state("ab\n");
+        type_text(&mut state, "x");
+        press(&mut state, KeyCode::Right, KeyModifiers::NONE);
+        type_text(&mut state, "y");
+
+        press(&mut state, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(state.live_content(), "xab\n");
+    }
+
+    #[test]
+    fn undo_reverts_consecutive_backspaces_as_one_step() {
+        let mut state = modeless_state("hello\n");
+        update(Message::CursorLineEnd, Size::new(40, 10), &mut state);
+        for _ in 0..3 {
+            press(&mut state, KeyCode::Backspace, KeyModifiers::NONE);
+        }
+        assert_eq!(state.live_content(), "he\n");
+
+        press(&mut state, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(state.live_content(), "hello\n");
+    }
+
+    #[test]
+    fn undo_reverts_forward_deletes_as_one_step() {
+        let mut state = modeless_state("ab\ncd\n");
+        for _ in 0..4 {
+            press(&mut state, KeyCode::Delete, KeyModifiers::NONE);
+        }
+        assert_eq!(state.live_content(), "d\n");
+
+        press(&mut state, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(state.live_content(), "ab\ncd\n");
+    }
+
+    #[test]
+    fn undo_with_nothing_to_undo_is_a_no_op() {
+        let mut state = modeless_state("ab\n");
+        press(&mut state, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(
+            press(&mut state, KeyCode::Char('z'), KeyModifiers::CONTROL),
+            None
+        );
+        assert_eq!(state.live_content(), "ab\n");
+    }
+
+    #[test]
+    fn ctrl_l_selects_all_and_ctrl_c_copies_it() {
+        let mut state = modeless_state("one\ntwo\n");
+        press(&mut state, KeyCode::Char('l'), KeyModifiers::CONTROL);
+        assert_eq!(
+            press(&mut state, KeyCode::Char('c'), KeyModifiers::CONTROL),
+            Some(AppMessage::CopyToClipboard("one\ntwo\n".into()))
+        );
+        assert_eq!(state.live_content(), "one\ntwo\n");
+    }
+
+    #[test]
+    fn ctrl_c_without_a_selection_copies_nothing() {
+        let mut state = modeless_state("one\n");
+        assert_eq!(
+            press(&mut state, KeyCode::Char('c'), KeyModifiers::CONTROL),
+            None
+        );
+    }
+
+    #[test]
+    fn ctrl_x_cuts_the_selection_to_the_clipboard() {
+        let mut state = modeless_state("hello world\n");
+        shift(&mut state, KeyCode::Right, 6);
+        let message = press(&mut state, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        assert!(matches!(
+            message,
+            Some(AppMessage::Batch(ref messages))
+                if messages.contains(&AppMessage::CopyToClipboard("hello ".into()))
+        ));
+        assert_eq!(state.live_content(), "world\n");
+
+        press(&mut state, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(state.live_content(), "hello world\n");
+    }
+
+    #[test]
+    fn ctrl_x_without_a_selection_cuts_the_current_line() {
+        let mut state = modeless_state("one\ntwo\nthree\n");
+        press(&mut state, KeyCode::Down, KeyModifiers::NONE);
+        let message = press(&mut state, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        assert!(matches!(
+            message,
+            Some(AppMessage::Batch(ref messages))
+                if messages.contains(&AppMessage::CopyToClipboard("two\n".into()))
+        ));
+        assert_eq!(state.live_content(), "one\nthree\n");
+    }
+
+    #[test]
+    fn insert_text_replaces_the_selection_as_one_undo_step() {
+        let mut state = modeless_state("hello world\n");
+        shift(&mut state, KeyCode::Right, 5);
+        update(
+            Message::InsertText("a\r\nb\nc".into()),
+            Size::new(40, 10),
+            &mut state,
+        );
+        assert_eq!(state.live_content(), "a\nb\nc world\n");
+        assert_eq!(state.cursor.source_offset(), 5);
+
+        press(&mut state, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(state.live_content(), "hello world\n");
+    }
+
+    #[test]
+    fn insert_text_works_in_vim_insert_mode() {
+        let mut state = vim_edit_state("ab\n");
+        state.set_insert_mode(true);
+        update(
+            Message::InsertText("xy".into()),
+            Size::new(40, 10),
+            &mut state,
+        );
+        assert_eq!(state.live_content(), "xyab\n");
+    }
+
+    #[test]
+    fn japanese_text_keeps_cursor_columns_in_display_width() {
+        let mut state = modeless_state("");
+        type_text(&mut state, "日本語");
+        assert_eq!(state.live_content(), "日本語");
+        assert_eq!(state.cursor.virtual_column(), 6);
+
+        update(
+            Message::InsertText("です\n改行".into()),
+            Size::new(40, 10),
+            &mut state,
+        );
+        assert_eq!(state.live_content(), "日本語です\n改行");
+        assert_eq!(state.cursor.virtual_column(), 4);
+
+        press(&mut state, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(state.live_content(), "日本語です\n改");
+        shift(&mut state, KeyCode::Left, 1);
+        assert_eq!(state.selected_text().as_deref(), Some("改"));
+    }
+
+    #[test]
+    fn ctrl_a_and_ctrl_e_move_to_line_bounds() {
+        let mut state = modeless_state("one\nhello world\n");
+        press(&mut state, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut state, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(state.cursor.source_offset(), 15);
+        assert!(state.is_editing(), "ctrl+e no longer leaves the edit view");
+
+        press(&mut state, KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_eq!(state.cursor.source_offset(), 4);
+    }
+
+    #[test]
+    fn ctrl_home_and_end_jump_to_document_bounds() {
+        let mut state = modeless_state("one\ntwo\nthree");
+        press(&mut state, KeyCode::End, KeyModifiers::CONTROL);
+        assert_eq!(state.cursor.source_offset(), 13);
+
+        press(
+            &mut state,
+            KeyCode::Home,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert_eq!(state.selected_text().as_deref(), Some("one\ntwo\nthree"));
+
+        press(&mut state, KeyCode::Esc, KeyModifiers::NONE);
+        press(&mut state, KeyCode::Home, KeyModifiers::CONTROL);
+        assert_eq!(state.cursor.source_offset(), 0);
+    }
+
+    #[test]
+    fn page_down_moves_the_cursor_by_a_screen() {
+        let content: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        let mut state = modeless_state(&content);
+        press(&mut state, KeyCode::PageDown, KeyModifiers::NONE);
+        let row = state.cursor.virtual_row();
+        assert!(row >= 9, "moved {row} rows");
+
+        press(&mut state, KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(state.cursor.virtual_row(), 0);
+    }
+
+    #[test]
+    fn esc_clears_the_selection_before_leaving_edit_view() {
+        let mut state = modeless_state("hello\n");
+        shift(&mut state, KeyCode::Right, 2);
+        press(&mut state, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!state.is_selecting());
+        assert!(state.is_editing());
+
+        press(&mut state, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!state.is_editing());
+    }
+
+    #[test]
+    fn modeless_ctrl_k_cuts_to_line_end_undoably() {
+        let mut state = modeless_state("ab cd\nef\n");
+        update(Message::CursorRight, Size::new(40, 10), &mut state);
+        update(Message::CursorRight, Size::new(40, 10), &mut state);
+        assert_eq!(
+            press(&mut state, KeyCode::Char('k'), KeyModifiers::CONTROL),
+            Some(AppMessage::CopyToClipboard(" cd".to_string()))
+        );
+        assert_eq!(state.live_content(), "ab\nef\n");
+
+        press(&mut state, KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(state.live_content(), "ab cd\nef\n");
+    }
+
+    #[test]
+    fn mouse_click_message_moves_the_cursor_in_vim_normal_mode_onto_text() {
+        use ratatui::{buffer::Buffer, layout::Rect, widgets::StatefulWidget};
+
+        let mut state = vim_edit_state("short\nlonger line\n");
+        let area = Rect::new(0, 0, 40, 12);
+        let mut buffer = Buffer::empty(area);
+        editor::NoteEditor::default().render(area, &mut buffer, &mut state);
+        let text = state.text_area;
+        let (_, row) = (0..text.height)
+            .map(|dy| (dy, text.y + dy))
+            .find(|&(_, y)| state.hit_test(text.x + 1, y) == Some((0, 1)))
+            .unwrap();
+
+        update(
+            Message::MouseClick {
+                col: text.right() - 1,
+                row,
+            },
+            Size::new(40, 10),
+            &mut state,
+        );
+        assert_eq!(
+            state.cursor.source_offset(),
+            4,
+            "normal mode rests on the last character, not past it"
+        );
     }
 
     #[test]
