@@ -193,6 +193,8 @@ pub(crate) enum Command {
     ExplorerNewNote,
     ExplorerDelete,
     ExplorerMove,
+    ExplorerOpenInNewTab,
+    TabCloseOthers,
 }
 
 fn str_to_command(s: &str) -> Option<Command> {
@@ -213,6 +215,8 @@ fn str_to_command(s: &str) -> Option<Command> {
         "explorer_new_note" => Some(Command::ExplorerNewNote),
         "explorer_delete" => Some(Command::ExplorerDelete),
         "explorer_move" => Some(Command::ExplorerMove),
+        "explorer_open_in_new_tab" => Some(Command::ExplorerOpenInNewTab),
+        "tab_close_others" => Some(Command::TabCloseOthers),
 
         "splash_up" => Some(Command::SplashUp),
         "splash_down" => Some(Command::SplashDown),
@@ -417,6 +421,10 @@ impl From<Command> for Message<'_> {
             Command::ExplorerNewNote => Message::NewNotePrompt,
             Command::ExplorerDelete => Message::RequestDelete,
             Command::ExplorerMove => Message::OpenMovePicker,
+            Command::ExplorerOpenInNewTab => {
+                Message::InNewTab(Box::new(Message::Explorer(explorer::Message::Enter)))
+            }
+            Command::TabCloseOthers => Message::CloseOtherTabs,
 
             Command::SplashUp => Message::Splash(splash_modal::Message::Up),
             Command::SplashDown => Message::Splash(splash_modal::Message::Down),

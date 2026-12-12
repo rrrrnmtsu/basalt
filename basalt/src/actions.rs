@@ -112,6 +112,7 @@ pub fn hints<'a>(config: &Config<'_>, context: Context) -> Vec<Hint<'a>> {
                 ),
                 hint(&[read, global], "⌫", "前へ戻る", Message::HistoryBack),
                 hint(&[read, global], "b", "被リンク", Message::OpenBacklinks),
+                hint(&[global], "^W", "タブを閉じる", Message::CloseTab),
                 hint(&[read, editor], "Esc", "一覧へ", Message::FocusPane(ActivePane::Explorer)),
                 switcher,
                 palette,
@@ -294,6 +295,7 @@ pub fn palette<'a>(config: &Config<'_>, context: PaletteContext<'_>) -> Vec<Pick
             entry(config, "次のタブ", "", Message::TabNext),
             entry(config, "前のタブ", "", Message::TabPrevious),
             entry(config, "タブを閉じる", "", Message::CloseTab),
+            entry(config, "他のタブをすべて閉じる", "", Message::CloseOtherTabs),
         ]);
     }
     items.extend([
@@ -363,6 +365,12 @@ pub fn explorer_menu<'a>(config: &Config<'_>, item: &Item) -> Vec<PickerItem<'a>
     let mut items = match item {
         Item::File { .. } => vec![
             entry(config, "開く", "", Message::Explorer(explorer::Message::Enter)),
+            entry(
+                config,
+                "新しいタブで開く",
+                "",
+                Message::InNewTab(Box::new(Message::Explorer(explorer::Message::Enter))),
+            ),
         ],
         Item::Directory { .. } => vec![
             entry(
@@ -398,7 +406,13 @@ pub fn editor_menu<'a>(
 ) -> Vec<PickerItem<'a>> {
     let mut items = vec![];
     if let Some(link) = link {
-        items.push(entry(config, "リンクを開く", "", Message::FollowLink(link)));
+        items.push(entry(config, "リンクを開く", "", Message::FollowLink(link.clone())));
+        items.push(entry(
+            config,
+            "リンクを新しいタブで開く",
+            "",
+            Message::InNewTab(Box::new(Message::FollowLink(link))),
+        ));
     }
     if let Some(text) = selection {
         items.push(entry(config, "コピー", "", Message::CopyToClipboard(text)));

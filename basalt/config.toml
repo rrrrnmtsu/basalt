@@ -13,6 +13,7 @@
 # tab_next: focuses the next open note tab (wraps around)
 # tab_previous: focuses the previous open note tab (wraps around)
 # tab_close: closes the focused note tab, asking first if it has unsaved changes
+# tab_close_others: closes every tab but the focused one
 #
 # command_palette: lists every action available right now; choose one by name
 # quick_switcher: jumps to a note by fuzzy-matching its name
@@ -38,6 +39,8 @@
 # explorer_new_note: asks for a name and creates the note in the selected folder
 # explorer_delete: moves the selected note or folder to the vault's .trash (asks first)
 # explorer_move: moves the selected note or folder into another folder
+# explorer_open_in_new_tab: opens the selected note in a new tab (a plain open
+#   replaces the current tab, like following a link in a browser)
 # explorer_sort: toggles note and folder sorting between A-z and Z-a
 # explorer_toggle: toggles explorer pane
 # explorer_toggle_outline: toggles outline pane
@@ -234,6 +237,7 @@ key_bindings = [
  { key = "d", command = "explorer_delete" },
  { key = "delete", command = "explorer_delete" },
  { key = "m", command = "explorer_move" },
+ { key = "shift+o", command = "explorer_open_in_new_tab" },
  { key = "y", command = "copy_note_path" },
  { key = "backspace", command = "history_back" },
  { key = "shift+n", command = "explorer_new_untitled_folder" },

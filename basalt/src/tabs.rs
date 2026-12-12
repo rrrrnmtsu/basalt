@@ -172,6 +172,15 @@ impl<'a> Tabs<'a> {
         });
     }
 
+    /// Shows `tab` in place of the active tab, like following a link in a
+    /// browser. Falls back to a new tab when there is none to replace.
+    pub fn replace_active(&mut self, tab: Tab<'a>) {
+        match self.tabs.get_mut(self.active) {
+            Some(active) => *active = tab,
+            None => self.open(tab),
+        }
+    }
+
     pub fn open(&mut self, tab: Tab<'a>) {
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
@@ -227,6 +236,18 @@ impl<'a> Tabs<'a> {
                 editor.set_filepath(&moved);
             }
         }
+    }
+
+    /// Keeps only the active tab. Returns how many tabs were closed.
+    pub fn close_others(&mut self) -> usize {
+        if self.active >= self.tabs.len() {
+            return 0;
+        }
+        let closed = self.tabs.len() - 1;
+        let active = self.tabs.remove(self.active);
+        self.tabs = vec![active];
+        self.active = 0;
+        closed
     }
 
     pub fn close_active(&mut self) {

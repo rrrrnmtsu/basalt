@@ -136,6 +136,9 @@ pub struct AppState<'a> {
     mouse: MouseTracker,
     pane_widths: config::PaneWidths,
     hints: Vec<actions::Hint<'a>>,
+    /// Set by an explicit "open in new tab" request and consumed by the next
+    /// SelectNote, which otherwise replaces the active tab.
+    open_in_new_tab: bool,
 }
 
 /// Where each part of the screen was drawn last frame, for mouse hit-testing.
@@ -300,6 +303,9 @@ pub enum Message<'a> {
     NewNotePrompt,
     /// Opens the note at this path and moves focus into it.
     OpenNote(PathBuf),
+    /// Runs the message with the next opened note going to a new tab.
+    InNewTab(Box<Message<'a>>),
+    CloseOtherTabs,
     /// Moves focus to a pane, deactivating the others.
     FocusPane(ActivePane),
     FocusTab(usize),
@@ -584,7 +590,13 @@ fn build_note_editor<'a>(
     editor
 }
 
-fn open_note(state: &mut AppState, config: &Config, selected_note: SelectedNote) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OpenIn {
+    CurrentTab,
+    NewTab,
+}
+
+fn open_note(state: &mut AppState, config: &Config, selected_note: SelectedNote, open_in: OpenIn) {
     if state.tabs.open_or_focus(selected_note.path()) {
         hydrate_active_tab(state, config);
     } else {
@@ -596,10 +608,16 @@ fn open_note(state: &mut AppState, config: &Config, selected_note: SelectedNote)
             EditorSettings::from(config),
         );
 
-        state.tabs.open(Tab {
+        let tab = Tab {
             note: selected_note,
             editor: TabEditor::Loaded(Box::new(editor)),
-        });
+        };
+        // Unsaved edits (autosave off) would be lost by replacing, so they
+        // keep their tab and the note opens beside them.
+        match open_in {
+            OpenIn::CurrentTab if !state.tabs.active_modified() => state.tabs.replace_active(tab),
+            _ => state.tabs.open(tab),
+        }
     }
 
     state.workspace_dirty = true;
@@ -1343,6 +1361,7 @@ impl<'a> App<'a> {
                 &mut state,
                 &config,
                 SelectedNote::new(name, &path, &content),
+                OpenIn::NewTab,
             );
             if let Some(editor) = state.tabs.active_editor_mut() {
                 editor.set_active(true);
@@ -1827,6 +1846,17 @@ impl<'a> App<'a> {
             if !list.contains(position) {
                 return (left_down || right_down).then_some(focus);
             }
+            let new_tab_click = mouse.kind == MouseEventKind::Down(MouseButton::Middle)
+                || (left_down
+                    && mouse
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER));
+            if new_tab_click && state.explorer.select_visible_row(row) {
+                return Some(Message::Batch(vec![
+                    focus,
+                    Message::InNewTab(Box::new(Message::Explorer(explorer::Message::Enter))),
+                ]));
+            }
             if left_down {
                 // The list re-centres on the selection after the first click,
                 // so the second click of a double click opens what the first
@@ -1912,10 +1942,17 @@ impl<'a> App<'a> {
                     || mouse.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
                 if clicks == 1 && follow && editor.link_at(col, row).is_some() {
                     state.mouse.drag = None;
-                    return Some(Message::Batch(vec![
-                        focus,
-                        Message::NoteEditor(note_editor::Message::MouseFollowLink { col, row }),
-                    ]));
+                    let follow = Message::NoteEditor(note_editor::Message::MouseFollowLink { col, row });
+                    // In reading view a plain click already follows, so the
+                    // modifier is free to mean "keep this tab, open another".
+                    let modified = mouse
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+                    let follow = match !editing && modified {
+                        true => Message::InNewTab(Box::new(follow)),
+                        false => follow,
+                    };
+                    return Some(Message::Batch(vec![focus, follow]));
                 }
                 let click = match clicks {
                     2 => note_editor::Message::MouseDoubleClick { col, row },
@@ -1923,6 +1960,11 @@ impl<'a> App<'a> {
                     _ => note_editor::Message::MouseClick { col, row },
                 };
                 Some(Message::Batch(vec![focus, Message::NoteEditor(click)]))
+            }
+            MouseEventKind::Down(MouseButton::Middle) if editor.link_at(col, row).is_some() => {
+                Some(Message::InNewTab(Box::new(Message::NoteEditor(
+                    note_editor::Message::MouseFollowLink { col, row },
+                ))))
             }
             MouseEventKind::Down(MouseButton::Right) => {
                 let link = editor.link_at(col, row);
@@ -2175,7 +2217,11 @@ impl<'a> App<'a> {
                     .active_note()
                     .is_some_and(|note| note.content != selected_note.content);
 
-                open_note(state, config, selected_note);
+                let open_in = match std::mem::take(&mut state.open_in_new_tab) {
+                    true => OpenIn::NewTab,
+                    false => OpenIn::CurrentTab,
+                };
+                open_note(state, config, selected_note, open_in);
 
                 rebuild_outline(state, config);
 
@@ -2499,6 +2545,33 @@ impl<'a> App<'a> {
                     Message::SelectNote(SelectedNote::new(&name, &path, &content)),
                     Message::FocusPane(ActivePane::NoteEditor),
                 ]));
+            }
+            Message::CloseOtherTabs => {
+                if config.autosave {
+                    let saved = state.tabs.autosave_all();
+                    record_autosaves(state, saved);
+                }
+                let unsaved = state.tabs.modified_count() - usize::from(state.tabs.active_modified());
+                if unsaved > 0 {
+                    return Some(Message::Toast(toast::Message::Create(Toast::warn(
+                        &format!("未保存のタブが {unsaved} 個あるので閉じませんでした"),
+                        Duration::from_secs(3),
+                    ))));
+                }
+                let closed = state.tabs.close_others();
+                state.workspace_dirty = true;
+                return Some(Message::Toast(toast::Message::Create(Toast::info(
+                    &format!("タブを {closed} 個閉じました"),
+                    Duration::from_secs(2),
+                ))));
+            }
+            Message::InNewTab(message) => {
+                state.open_in_new_tab = true;
+                let mut next = Some(*message);
+                while next.is_some() {
+                    next = App::update(terminal, config, state, next);
+                }
+                state.open_in_new_tab = false;
             }
             Message::FocusPane(pane) => {
                 state.explorer.set_active(false);
@@ -3050,7 +3123,12 @@ mod tests {
         for name in names {
             let path = dir.path().join(format!("{name}.md"));
             fs::write(&path, "").unwrap();
-            open_note(&mut state, config, SelectedNote::new(name, &path, ""));
+            open_note(
+                &mut state,
+                config,
+                SelectedNote::new(name, &path, ""),
+                OpenIn::NewTab,
+            );
         }
         state
     }
@@ -3703,6 +3781,104 @@ mod ux_tests {
         let editor = state.tabs.active_editor().unwrap();
         assert!(editor.viewport().top() > 0, "the note scrolled");
         assert_eq!(state.explorer.list_state.selected(), selected_before);
+    }
+
+    #[test]
+    fn opening_notes_one_after_another_reuses_the_tab() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        for name in ["a.md", "b.md", "dir/c.md", "a.md"] {
+            run(&config, &mut state, Message::OpenNote(dir.path().join(name)));
+        }
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.tabs.active_note().unwrap().name(), "a");
+    }
+
+    #[test]
+    fn following_links_reuses_the_tab_and_back_still_works() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        run(&config, &mut state, Message::OpenNote(dir.path().join("a.md")));
+        run(
+            &config,
+            &mut state,
+            Message::FollowLink(note_editor::LinkTarget::Wikilink("b".into())),
+        );
+        assert_eq!(state.tabs.len(), 1);
+        run(&config, &mut state, Message::HistoryBack);
+        assert_eq!(state.tabs.active_note().unwrap().name(), "a");
+    }
+
+    #[test]
+    fn open_in_new_tab_adds_a_tab_only_when_asked() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        run(&config, &mut state, Message::OpenNote(dir.path().join("a.md")));
+        run(
+            &config,
+            &mut state,
+            Message::InNewTab(Box::new(Message::OpenNote(dir.path().join("b.md")))),
+        );
+        assert_eq!(state.tabs.len(), 2);
+        run(&config, &mut state, Message::OpenNote(dir.path().join("dir/c.md")));
+        assert_eq!(state.tabs.len(), 2, "the flag is used up by one open");
+    }
+
+    #[test]
+    fn unsaved_edits_keep_their_tab_when_autosave_is_off() {
+        let dir = TempDir::new().unwrap();
+        let config = Config {
+            autosave: false,
+            ..Config::default()
+        };
+        let mut state = vault_state(&dir);
+        run(&config, &mut state, Message::OpenNote(dir.path().join("a.md")));
+        state.tabs.active_editor_mut().unwrap().splice(0..0, "draft ");
+        run(&config, &mut state, Message::OpenNote(dir.path().join("b.md")));
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.tabs.modified_count(), 1);
+    }
+
+    #[test]
+    fn close_other_tabs_keeps_only_the_active_one() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        for name in ["a.md", "b.md", "dir/c.md"] {
+            run(
+                &config,
+                &mut state,
+                Message::InNewTab(Box::new(Message::OpenNote(dir.path().join(name)))),
+            );
+        }
+        assert_eq!(state.tabs.len(), 3);
+        run(&config, &mut state, Message::CloseOtherTabs);
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.tabs.active_note().unwrap().name(), "c");
+    }
+
+    #[test]
+    fn middle_click_on_a_note_row_opens_it_in_a_new_tab() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        run(&config, &mut state, Message::OpenNote(dir.path().join("a.md")));
+        run(&config, &mut state, Message::FocusPane(ActivePane::Explorer));
+        render(&config, &mut state);
+        let list = state.explorer.list_area;
+        let index = state
+            .explorer
+            .flat_items
+            .iter()
+            .position(|(item, _)| item.path().ends_with("b.md"))
+            .unwrap();
+        let y = list.y + (index - state.explorer.list_state.offset()) as u16;
+        run(&config, &mut state, mouse(MouseEventKind::Down(MouseButton::Middle), list.x + 3, y));
+        assert_eq!(state.tabs.len(), 2);
+        assert_eq!(state.tabs.active_note().unwrap().name(), "b");
     }
 
     #[test]
