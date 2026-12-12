@@ -189,6 +189,46 @@ impl<'a> Tabs<'a> {
         }
     }
 
+    pub fn focus(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            self.active = index;
+        }
+    }
+
+    pub fn active_index(&self) -> usize {
+        self.active
+    }
+
+    /// Drops every tab whose note is `path` or lives under it, so a deleted
+    /// note or folder leaves no tab pointing at a missing file.
+    pub fn close_under(&mut self, path: &Path) {
+        let active_path = self.active_note().map(|note| note.path().to_path_buf());
+        self.tabs.retain(|tab| !tab.note.path().starts_with(path));
+        self.active = active_path
+            .and_then(|active| self.index_of(&active))
+            .unwrap_or(self.active)
+            .min(self.tabs.len().saturating_sub(1));
+    }
+
+    /// Re-points tabs at `old` or under it to the same place under `new`,
+    /// after a note or folder was moved.
+    pub fn rebase(&mut self, old: &Path, new: &Path) {
+        for tab in &mut self.tabs {
+            let Ok(rest) = tab.note.path().strip_prefix(old) else {
+                continue;
+            };
+            let moved = if rest.as_os_str().is_empty() {
+                new.to_path_buf()
+            } else {
+                new.join(rest)
+            };
+            tab.note.set_path(&moved);
+            if let Some(editor) = tab.editor.loaded_mut() {
+                editor.set_filepath(&moved);
+            }
+        }
+    }
+
     pub fn close_active(&mut self) {
         if self.active < self.tabs.len() {
             self.tabs.remove(self.active);

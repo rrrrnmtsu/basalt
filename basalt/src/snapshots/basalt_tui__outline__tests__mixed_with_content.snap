@@ -2,7 +2,7 @@
 source: basalt/src/outline.rs
 expression: terminal.backend()
 ---
-"╭───────────────── ▶ Outline ╮"
+"╭────────────────── ▶ 見出し ╮" Hidden by multi-width symbols: [(23, " "), (25, " "), (27, " ")]
 "│ ▾ Chapter 1                │"
 "│ │ ▾ Section 1.1            │"
 "│ │ │   Subsection 1.1.1     │"

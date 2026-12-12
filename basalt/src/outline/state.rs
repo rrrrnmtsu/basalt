@@ -18,6 +18,7 @@ pub struct OutlineState {
     pub(crate) active: bool,
     pub(crate) symbols: Symbols,
     pub(crate) theme: Theme,
+    pub(crate) list_area: ratatui::layout::Rect,
 }
 
 impl OutlineState {
@@ -229,6 +230,18 @@ impl OutlineState {
                 .map(|item| Self::toggle_item_in_tree(item, &target_range, true))
                 .collect();
         };
+    }
+
+    /// Selects the heading drawn at `row` (0 = first visible row).
+    pub fn select_visible_row(&mut self, row: u16) -> bool {
+        let index = self.list_state.offset() + usize::from(row);
+        let count = self.items.flatten().len();
+        if index < count {
+            self.list_state.select(Some(index));
+            true
+        } else {
+            false
+        }
     }
 
     pub fn select_at(&mut self, index: usize) {

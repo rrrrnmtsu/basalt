@@ -138,12 +138,12 @@ pub enum Mode {
 impl Mode {
     pub fn label(self) -> &'static str {
         match self {
-            Mode::Insert => "INSERT",
-            Mode::Normal => "NORMAL",
-            Mode::Visual => "VISUAL",
-            Mode::VisualLine => "V-LINE",
-            Mode::Edit => "EDIT",
-            Mode::Read => "READ",
+            Mode::Insert => "挿入",
+            Mode::Normal => "ノーマル",
+            Mode::Visual => "選択",
+            Mode::VisualLine => "行選択",
+            Mode::Edit => "編集",
+            Mode::Read => "閲覧",
         }
     }
 

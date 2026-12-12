@@ -5,7 +5,10 @@ use ratatui::{
     buffer::Buffer,
     crossterm::{
         cursor::{MoveTo, SetCursorStyle, Show},
-        event::{self, Event, KeyCode, KeyEvent, KeyEventKind},
+        event::{
+            self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+            MouseEventKind,
+        },
         execute, terminal,
     },
     layout::{Constraint, Flex, Layout, Position, Rect, Size},
@@ -38,7 +41,11 @@ use std::{
 };
 
 use crate::{
+    actions,
     command,
+    confirm_modal::{self, ConfirmModal, ConfirmState},
+    header,
+    picker::{self, PickerItem, PickerModal, PickerState, Placement, Spec},
     completion::{self, CompletionState, Dropdown},
     config::{
         self, symbol::Symbols, Config, Keystroke, LineNumbers, NoteEditorMode, TabsSync, Theme,
@@ -121,6 +128,64 @@ pub struct AppState<'a> {
     debug_log_modal: DebugLogModalState,
     theme_selector_modal: ThemeSelectorModalState,
     unsaved_modal: UnsavedModalState,
+
+    picker: PickerState<'a>,
+    confirm: ConfirmState<'a>,
+    regions: Regions,
+    history: History,
+    mouse: MouseTracker,
+    pane_widths: config::PaneWidths,
+    hints: Vec<actions::Hint<'a>>,
+}
+
+/// Where each part of the screen was drawn last frame, for mouse hit-testing.
+#[derive(Clone, Debug, Default)]
+struct Regions {
+    header: Rect,
+    content: Rect,
+    explorer: Option<Rect>,
+    note: Rect,
+    outline: Rect,
+    hints: Vec<Rect>,
+}
+
+/// Notes visited in this session, for back / forward.
+#[derive(Clone, Debug, Default)]
+struct History {
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
+    /// Set while back/forward itself opens a note, so that open isn't
+    /// recorded as a new visit (which would wipe the forward stack).
+    navigating: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Drag {
+    ExplorerEdge,
+    OutlineEdge,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MouseTracker {
+    last_down: Option<(Instant, Position)>,
+    clicks: u8,
+    drag: Option<Drag>,
+}
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+impl MouseTracker {
+    /// Counts consecutive clicks at the same cell: 1, 2 (double), 3 (triple).
+    fn press(&mut self, position: Position, now: Instant) -> u8 {
+        self.clicks = match self.last_down {
+            Some((at, last)) if last == position && now.duration_since(at) < DOUBLE_CLICK => {
+                (self.clicks % 3) + 1
+            }
+            _ => 1,
+        };
+        self.last_down = Some((now, position));
+        self.clicks
+    }
 }
 
 impl<'a> AppState<'a> {
@@ -133,6 +198,14 @@ impl<'a> AppState<'a> {
         // visually top modal is the one that receives input.
         if self.debug_log_modal.visible {
             return ActivePane::DebugLogModal;
+        }
+
+        if self.confirm.visible {
+            return ActivePane::Confirm;
+        }
+
+        if self.picker.visible {
+            return ActivePane::Picker;
         }
 
         if self.help_modal.visible {
@@ -209,6 +282,30 @@ pub enum Message<'a> {
     UnsavedModal(unsaved_modal::Message),
     PreviewTheme(Theme),
     SaveTheme(String),
+
+    OpenPalette,
+    OpenSwitcher,
+    OpenBacklinks,
+    OpenMovePicker,
+    Picker(picker::Message),
+    Confirm(confirm_modal::Message),
+    RequestDelete,
+    DeleteEntry(PathBuf),
+    MoveEntry {
+        from: PathBuf,
+        to_dir: PathBuf,
+    },
+    NewNotePrompt,
+    /// Opens the note at this path and moves focus into it.
+    OpenNote(PathBuf),
+    /// Moves focus to a pane, deactivating the others.
+    FocusPane(ActivePane),
+    FocusTab(usize),
+    HistoryBack,
+    HistoryForward,
+    CopyNotePath,
+    Mouse(MouseEvent),
+    Paste(String),
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -224,21 +321,25 @@ pub enum ActivePane {
     VaultSelectorModal,
     DebugLogModal,
     ThemeSelectorModal,
+    Picker,
+    Confirm,
 }
 
 impl From<ActivePane> for &str {
     fn from(value: ActivePane) -> Self {
         match value {
-            ActivePane::Splash => "Splash",
-            ActivePane::Explorer => "Explorer",
-            ActivePane::NoteEditor => "Note Editor",
-            ActivePane::Outline => "Outline",
-            ActivePane::Input => "Input",
-            ActivePane::HelpModal => "Help",
-            ActivePane::SearchModal => "Search",
-            ActivePane::VaultSelectorModal => "Vault Selector",
-            ActivePane::DebugLogModal => "Debug Log",
-            ActivePane::ThemeSelectorModal => "Theme Selector",
+            ActivePane::Splash => "起動",
+            ActivePane::Explorer => "ファイル",
+            ActivePane::NoteEditor => "ノート",
+            ActivePane::Outline => "アウトライン",
+            ActivePane::Input => "入力",
+            ActivePane::HelpModal => "ヘルプ",
+            ActivePane::SearchModal => "全文検索",
+            ActivePane::VaultSelectorModal => "Vault選択",
+            ActivePane::DebugLogModal => "ログ",
+            ActivePane::ThemeSelectorModal => "テーマ",
+            ActivePane::Picker => "選択",
+            ActivePane::Confirm => "確認",
         }
     }
 }
@@ -403,6 +504,9 @@ fn active_config_section<'a>(
         ActivePane::NoteEditor => &config.note_editor,
         ActivePane::SearchModal => &config.search,
         ActivePane::DebugLogModal => &config.debug_log_modal,
+        // Both take every key before section lookup; this arm is unreachable
+        // in practice and maps to a section without global-looking bindings.
+        ActivePane::Picker | ActivePane::Confirm => &config.input_modal,
     }
 }
 
@@ -755,6 +859,132 @@ fn normal_mode_raw_key(
     }
 }
 
+fn relative_dir(root: &Path, path: &Path) -> String {
+    path.parent()
+        .and_then(|parent| parent.strip_prefix(root).ok())
+        .map(|parent| parent.display().to_string())
+        .unwrap_or_default()
+}
+
+/// Open tabs first (most recent focus first), then the rest of the vault, so
+/// an empty query already offers the notes you were just in.
+fn switcher_items<'a>(state: &AppState) -> Vec<PickerItem<'a>> {
+    let root = &state.vault.path;
+    let open: Vec<PathBuf> = state
+        .tabs
+        .notes()
+        .map(|note| note.path().to_path_buf())
+        .collect();
+    let mut notes = state.explorer.notes();
+    notes.sort_by_key(|note| {
+        open.iter()
+            .position(|path| path == note.path())
+            .unwrap_or(usize::MAX)
+    });
+    notes
+        .into_iter()
+        .map(|note| {
+            let marker = if open.iter().any(|path| path == note.path()) {
+                "● "
+            } else {
+                ""
+            };
+            PickerItem::new(
+                format!("{marker}{}", note.name()),
+                Message::OpenNote(note.path().to_path_buf()),
+            )
+            .detail(relative_dir(root, note.path()))
+        })
+        .collect()
+}
+
+/// Lines in other notes that link to `name`, as `[[name]]`, `[[name|alias]]`,
+/// `[[name#heading]]` or `[[folder/name]]`.
+fn backlink_items<'a>(
+    notes: &[basalt_core::obsidian::Note],
+    name: &str,
+    own_path: &Path,
+) -> Vec<PickerItem<'a>> {
+    let needle = name.to_lowercase();
+    let links_here = |line: &str| {
+        line.to_lowercase().match_indices("[[").any(|(start, _)| {
+            let rest = &line.to_lowercase()[start + 2..];
+            let target = rest
+                .split(['|', '#', ']'])
+                .next()
+                .unwrap_or_default()
+                .trim();
+            let target = target.rsplit('/').next().unwrap_or(target);
+            let target = target.strip_suffix(".md").unwrap_or(target);
+            target == needle
+        })
+    };
+    notes
+        .iter()
+        .filter(|note| note.path() != own_path)
+        .filter_map(|note| {
+            let content = fs::read_to_string(note.path()).ok()?;
+            let (line, text) = content
+                .lines()
+                .enumerate()
+                .find(|(_, line)| links_here(line))?;
+            Some(
+                PickerItem::new(
+                    note.name().to_string(),
+                    Message::Batch(vec![
+                        Message::OpenNote(note.path().to_path_buf()),
+                        Message::JumpToLine { line, column: 0 },
+                    ]),
+                )
+                .detail(text.trim().chars().take(80).collect::<String>()),
+            )
+        })
+        .collect()
+}
+
+/// Bracketed paste goes to whatever is taking text input; elsewhere it is
+/// ignored rather than replayed as key presses that could trigger commands.
+fn paste_message<'a>(state: &AppState, text: String) -> Option<Message<'a>> {
+    match state.active_component() {
+        ActivePane::Picker => Some(Message::Batch(
+            text.chars()
+                .filter(|character| !character.is_control())
+                .map(|character| Message::Picker(picker::Message::Char(character)))
+                .collect(),
+        )),
+        ActivePane::Input => Some(Message::Input(input::Message::Paste(text))),
+        ActivePane::SearchModal => Some(Message::Batch(
+            text.chars()
+                .filter(|character| !character.is_control())
+                .map(|character| Message::Search(search::Message::InsertChar(character)))
+                .collect(),
+        )),
+        ActivePane::NoteEditor
+            if state
+                .tabs
+                .active_editor()
+                .is_some_and(|editor| editor.is_editing()) =>
+        {
+            Some(Message::Batch(
+                text.chars()
+                    .filter(|character| *character != '\r')
+                    .map(|character| {
+                        let code = match character {
+                            '\n' => KeyCode::Enter,
+                            other => KeyCode::Char(other),
+                        };
+                        Message::NoteEditor(note_editor::Message::KeyEvent(KeyEvent::new(
+                            code,
+                            KeyModifiers::NONE,
+                        )))
+                    })
+                    .collect(),
+            ))
+        }
+        _ => None,
+    }
+}
+
 pub struct Startup<'a> {
     pub terminal: DefaultTerminal,
     pub vaults: Vec<&'a Vault>,
@@ -1095,6 +1325,7 @@ impl<'a> App<'a> {
                 min_level: log_level,
                 ..Default::default()
             },
+            pane_widths: config::PaneWidths::load(),
             toasts: warnings
                 .into_iter()
                 .chain(obsidian_config_error)
@@ -1301,6 +1532,8 @@ impl<'a> App<'a> {
             Event::Key(key_event) if key_event.kind == KeyEventKind::Press => {
                 App::handle_key_event(config, state, key_event)
             }
+            Event::Mouse(mouse) => Some(Message::Mouse(mouse)),
+            Event::Paste(text) => Some(Message::Paste(text)),
             _ => None,
         }
     }
@@ -1313,6 +1546,17 @@ impl<'a> App<'a> {
         if state.unsaved_modal.is_visible() {
             state.pending_keys.clear();
             return unsaved_modal::handle_key_event(key_event).map(Message::UnsavedModal);
+        }
+
+        if state.confirm.visible {
+            state.pending_keys.clear();
+            return confirm_modal::handle_key_event(key_event).map(Message::Confirm);
+        }
+
+        if state.picker.visible && !state.debug_log_modal.visible {
+            state.pending_keys.clear();
+            return picker::handle_key_event(key_event, state.picker.is_filterable())
+                .map(Message::Picker);
         }
 
         // Vim normal-mode inputs no static binding can express: a pending
@@ -1384,6 +1628,300 @@ impl<'a> App<'a> {
                 active,
                 &mut state.pending_keys,
             ),
+        }
+    }
+
+    /// Mouse input mirrors the keyboard: every click resolves to a message a
+    /// key binding could also send, so there is no mouse-only shortcut past a
+    /// confirmation or a guard.
+    fn handle_mouse(
+        config: &Config,
+        state: &mut AppState<'a>,
+        mouse: MouseEvent,
+    ) -> Option<Message<'a>> {
+        let position = Position::new(mouse.column, mouse.row);
+        let wheel = match mouse.kind {
+            MouseEventKind::ScrollUp => -3,
+            MouseEventKind::ScrollDown => 3,
+            _ => 0,
+        };
+        let left_down = mouse.kind == MouseEventKind::Down(MouseButton::Left);
+        let right_down = mouse.kind == MouseEventKind::Down(MouseButton::Right);
+        let repeat = |message: Message<'a>, times: i32| {
+            Message::Batch(vec![message; times.unsigned_abs() as usize])
+        };
+
+        if state.unsaved_modal.is_visible() {
+            return None;
+        }
+        if state.confirm.visible {
+            return left_down.then_some(Message::Confirm(confirm_modal::Message::Click(position)));
+        }
+        if state.picker.visible {
+            let list = state.picker.list_area;
+            let row = position.y.saturating_sub(list.y);
+            return match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) if list.contains(position) => {
+                    Some(Message::Picker(picker::Message::Pick { row, accept: true }))
+                }
+                MouseEventKind::Moved if list.contains(position) => {
+                    Some(Message::Picker(picker::Message::Pick { row, accept: false }))
+                }
+                MouseEventKind::Down(_) if !state.picker.area.contains(position) => {
+                    Some(Message::Picker(picker::Message::Close))
+                }
+                _ if wheel != 0 => Some(Message::Picker(picker::Message::Scroll(wheel))),
+                _ => None,
+            };
+        }
+
+        // Full-screen modals: the wheel scrolls them, clicks are left to keys.
+        let step = |up: Message<'a>, down: Message<'a>| {
+            (wheel != 0).then(|| repeat(if wheel < 0 { up } else { down }, wheel))
+        };
+        match state.active_component() {
+            ActivePane::DebugLogModal => {
+                return step(
+                    Message::DebugLog(debug_log::Message::ScrollUp(ScrollAmount::One)),
+                    Message::DebugLog(debug_log::Message::ScrollDown(ScrollAmount::One)),
+                )
+            }
+            ActivePane::HelpModal => {
+                return step(
+                    Message::HelpModal(help_modal::Message::ScrollUp(ScrollAmount::One)),
+                    Message::HelpModal(help_modal::Message::ScrollDown(ScrollAmount::One)),
+                )
+            }
+            ActivePane::SearchModal => {
+                return step(
+                    Message::Search(search::Message::Up),
+                    Message::Search(search::Message::Down),
+                )
+            }
+            ActivePane::ThemeSelectorModal => {
+                return step(
+                    Message::ThemeSelectorModal(theme_selector_modal::Message::Up),
+                    Message::ThemeSelectorModal(theme_selector_modal::Message::Down),
+                )
+            }
+            ActivePane::VaultSelectorModal => {
+                return step(
+                    Message::VaultSelectorModal(vault_selector_modal::Message::Up),
+                    Message::VaultSelectorModal(vault_selector_modal::Message::Down),
+                )
+            }
+            ActivePane::Splash => {
+                return step(
+                    Message::Splash(splash_modal::Message::Up),
+                    Message::Splash(splash_modal::Message::Down),
+                )
+            }
+            ActivePane::Input => {
+                return left_down.then_some(Message::Input(input::Message::Cancel));
+            }
+            _ => {}
+        }
+
+        let regions = state.regions.clone();
+        let explorer_open = state.explorer.is_open();
+        let on_explorer_edge = regions.explorer.is_some_and(|area| {
+            explorer_open
+                && state.explorer.visibility == Visibility::Visible
+                && position.x + 1 == area.right()
+                && area.contains(position)
+        });
+        let on_outline_edge = state.outline.is_open()
+            && position.x == regions.outline.x
+            && regions.outline.contains(position);
+
+        match mouse.kind {
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let content = regions.content;
+                match state.mouse.drag {
+                    Some(Drag::ExplorerEdge) => {
+                        let max = content.width.saturating_sub(30).max(config::PaneWidths::MIN);
+                        state.pane_widths.explorer = (position.x.saturating_sub(content.x) + 1)
+                            .clamp(config::PaneWidths::MIN, max);
+                    }
+                    Some(Drag::OutlineEdge) => {
+                        let max = content.width.saturating_sub(30).max(config::PaneWidths::MIN);
+                        state.pane_widths.outline = content
+                            .right()
+                            .saturating_sub(position.x)
+                            .clamp(config::PaneWidths::MIN, max);
+                    }
+                    None => {}
+                }
+                return None;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if matches!(state.mouse.drag, Some(Drag::ExplorerEdge | Drag::OutlineEdge)) {
+                    state.pane_widths.save();
+                }
+                state.mouse.drag = None;
+                return None;
+            }
+            _ => {}
+        }
+
+        let clicks = if left_down || right_down {
+            state.mouse.press(position, Instant::now())
+        } else {
+            0
+        };
+
+        if left_down && (on_explorer_edge || on_outline_edge) {
+            if clicks >= 2 {
+                let defaults = config::PaneWidths::default();
+                if on_explorer_edge {
+                    state.pane_widths.explorer = defaults.explorer;
+                } else {
+                    state.pane_widths.outline = defaults.outline;
+                }
+                state.pane_widths.save();
+            } else {
+                state.mouse.drag = Some(if on_explorer_edge {
+                    Drag::ExplorerEdge
+                } else {
+                    Drag::OutlineEdge
+                });
+            }
+            return None;
+        }
+
+        if regions.header.contains(position) {
+            let tab = header::tab_at(regions.header, config.symbols.preset, &state.tabs, position.x);
+            return match (mouse.kind, tab) {
+                (MouseEventKind::Down(MouseButton::Left), Some(index)) => {
+                    Some(Message::FocusTab(index))
+                }
+                (MouseEventKind::Down(MouseButton::Middle), Some(index)) => {
+                    Some(Message::Batch(vec![Message::FocusTab(index), Message::CloseTab]))
+                }
+                _ => None,
+            };
+        }
+
+        if left_down {
+            if let Some(index) = regions.hints.iter().position(|area| area.contains(position)) {
+                return state.hints.get(index).map(|hint| hint.message.clone());
+            }
+        }
+
+        if regions.explorer.is_some_and(|area| area.contains(position)) {
+            if !explorer_open {
+                return left_down.then_some(Message::Explorer(explorer::Message::Toggle));
+            }
+            let list = state.explorer.list_area;
+            let row = position.y.saturating_sub(list.y);
+            let focus = Message::FocusPane(ActivePane::Explorer);
+            if wheel != 0 {
+                return Some(repeat(
+                    Message::Explorer(if wheel < 0 {
+                        explorer::Message::Up
+                    } else {
+                        explorer::Message::Down
+                    }),
+                    wheel,
+                ));
+            }
+            if !list.contains(position) {
+                return (left_down || right_down).then_some(focus);
+            }
+            if left_down {
+                // The list re-centres on the selection after the first click,
+                // so the second click of a double click opens what the first
+                // one selected rather than whatever row is now under it.
+                let click = if clicks >= 2 {
+                    Message::Explorer(explorer::Message::Enter)
+                } else {
+                    Message::Explorer(explorer::Message::ClickRow { row, open: false })
+                };
+                return Some(Message::Batch(vec![focus, click]));
+            }
+            if right_down && state.explorer.select_visible_row(row) {
+                let items = state
+                    .explorer
+                    .current_item()
+                    .map(|item| actions::explorer_menu(config, item))
+                    .unwrap_or_default();
+                state.picker.open(Spec {
+                    title: String::new(),
+                    items,
+                    filterable: false,
+                    placement: Placement::At(position),
+                    empty_text: String::new(),
+                });
+                return Some(focus);
+            }
+            return None;
+        }
+
+        if regions.outline.contains(position) {
+            if !state.outline.is_open() {
+                return left_down.then_some(Message::Outline(outline::Message::Toggle));
+            }
+            if wheel != 0 {
+                return Some(repeat(
+                    Message::Outline(if wheel < 0 {
+                        outline::Message::Up
+                    } else {
+                        outline::Message::Down
+                    }),
+                    wheel,
+                ));
+            }
+            let list = state.outline.list_area;
+            if left_down && list.contains(position) {
+                return Some(Message::Batch(vec![
+                    Message::FocusPane(ActivePane::Outline),
+                    Message::Outline(outline::Message::ClickRow(position.y - list.y)),
+                ]));
+            }
+            return left_down.then_some(Message::FocusPane(ActivePane::Outline));
+        }
+
+        if regions.note.contains(position) {
+            return App::handle_editor_mouse(config, state, mouse, position, clicks, wheel);
+        }
+
+        None
+    }
+
+    fn handle_editor_mouse(
+        config: &Config,
+        state: &mut AppState<'a>,
+        mouse: MouseEvent,
+        position: Position,
+        clicks: u8,
+        wheel: i32,
+    ) -> Option<Message<'a>> {
+        let _ = clicks;
+        if wheel != 0 {
+            let amount = if wheel < 0 {
+                note_editor::Message::ScrollUp(ScrollAmount::One)
+            } else {
+                note_editor::Message::ScrollDown(ScrollAmount::One)
+            };
+            return Some(Message::Batch(vec![Message::NoteEditor(amount); 3]));
+        }
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                Some(Message::FocusPane(ActivePane::NoteEditor))
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                let editing = state.tabs.active_editor().is_some_and(|editor| editor.is_editing());
+                let items = actions::editor_menu(config, editing, None, None);
+                state.picker.open(Spec {
+                    title: String::new(),
+                    items,
+                    filterable: false,
+                    placement: Placement::At(position),
+                    empty_text: String::new(),
+                });
+                Some(Message::FocusPane(ActivePane::NoteEditor))
+            }
+            _ => None,
         }
     }
 
@@ -1608,6 +2146,14 @@ impl<'a> App<'a> {
             }
             Message::SelectNote(selected_note) => {
                 info!(note = %selected_note.name, "selected note");
+                let previous = state.tabs.active_note().map(|note| note.path().to_path_buf());
+                if !state.history.navigating
+                    && previous.as_deref().is_some_and(|path| path != selected_note.path())
+                {
+                    state.history.back.extend(previous);
+                    state.history.forward.clear();
+                }
+                state.history.navigating = false;
                 let is_different = state
                     .tabs
                     .active_note()
@@ -1736,6 +2282,250 @@ impl<'a> App<'a> {
             Message::HelpModal(message) => {
                 return help_modal::update(&message, state.screen_size, &mut state.help_modal);
             }
+            Message::OpenPalette => {
+                if state.splash_modal.visible {
+                    return None;
+                }
+                let items = actions::palette(
+                    config,
+                    actions::PaletteContext {
+                        has_note: state.tabs.active_note().is_some(),
+                        explorer_item: state.explorer.current_item(),
+                        editing: state.tabs.active_editor().is_some_and(|e| e.is_editing()),
+                    },
+                );
+                state.picker.open(Spec {
+                    title: "コマンド".into(),
+                    items,
+                    filterable: true,
+                    placement: Placement::Center,
+                    empty_text: "該当するコマンドなし".into(),
+                });
+            }
+            Message::OpenSwitcher => {
+                if state.splash_modal.visible || state.workspace == Workspace::File {
+                    return None;
+                }
+                state.picker.open(Spec {
+                    title: "ノートを開く".into(),
+                    items: switcher_items(state),
+                    filterable: true,
+                    placement: Placement::Center,
+                    empty_text: "該当するノートなし".into(),
+                });
+            }
+            Message::OpenBacklinks => {
+                let note = state.tabs.active_note()?;
+                let name = note.name().to_string();
+                let items = backlink_items(&state.explorer.notes(), &name, note.path());
+                state.picker.open(Spec {
+                    title: format!("被リンク: {name}（{}件）", items.len()),
+                    items,
+                    filterable: true,
+                    placement: Placement::Center,
+                    empty_text: "このノートへのリンクはありません".into(),
+                });
+            }
+            Message::OpenMovePicker => {
+                let item = state.explorer.current_item()?;
+                let source = item.path().to_path_buf();
+                let name = source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let items = actions::move_targets(
+                    &state.vault.path,
+                    &state.vault.name,
+                    state.explorer.directories(),
+                    &source,
+                );
+                state.picker.open(Spec {
+                    title: format!("「{name}」の移動先"),
+                    items,
+                    filterable: true,
+                    placement: Placement::Center,
+                    empty_text: "移動できるフォルダがありません".into(),
+                });
+            }
+            Message::Picker(message) => return picker::update(message, &mut state.picker),
+            Message::Confirm(message) => return confirm_modal::update(message, &mut state.confirm),
+            Message::RequestDelete => {
+                let item = state.explorer.current_item()?;
+                let path = item.path().to_path_buf();
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let kind = match item {
+                    Item::Directory { .. } => "フォルダ",
+                    Item::File { .. } => "ノート",
+                };
+                state.confirm.open(
+                    format!("{kind}を削除"),
+                    format!("「{name}」を vault の .trash フォルダへ移動します。Obsidian のゴミ箱と同じ場所なので、そこから戻せます。"),
+                    "削除",
+                    Message::DeleteEntry(path),
+                );
+            }
+            Message::DeleteEntry(path) => {
+                let result = basalt_core::obsidian::VaultEntry::try_from(path.as_path())
+                    .and_then(|entry| state.vault.trash(entry));
+                return Some(match result {
+                    // Not RefreshVault: that re-opens whatever row the cursor
+                    // lands on, which after a delete is an unrelated note.
+                    Ok(_) => {
+                        state.tabs.close_under(&path);
+                        hydrate_active_tab(state, config);
+                        state.explorer.refresh_entries(state.vault.entries());
+                        if state
+                            .explorer
+                            .selected_item_path
+                            .as_deref()
+                            .is_some_and(|selected| selected.starts_with(&path))
+                        {
+                            state.explorer.selected_item_path = None;
+                            state.explorer.selected_item_index = None;
+                            state.explorer.selected_note = None;
+                        }
+                        sync_explorer_to_active_tab(state);
+                        rebuild_outline(state, config);
+                        state.workspace_dirty = true;
+                        Message::Toast(toast::Message::Create(Toast::success(
+                            ".trash へ移動しました",
+                            Duration::from_secs(2),
+                        )))
+                    }
+                    Err(error) => {
+                        error!(?error, path = %path.display(), "failed to delete");
+                        Message::Toast(toast::Message::Create(Toast::error(
+                            &format!("削除できませんでした: {error}"),
+                            Duration::from_secs(3),
+                        )))
+                    }
+                });
+            }
+            Message::MoveEntry { from, to_dir } => {
+                let file_name = from.file_name()?;
+                let to = to_dir.join(file_name);
+                if to.exists() {
+                    return Some(Message::Toast(toast::Message::Create(Toast::error(
+                        "移動先に同じ名前があります",
+                        Duration::from_secs(3),
+                    ))));
+                }
+                return Some(match fs::rename(&from, &to) {
+                    // Wikilinks resolve by note name, which a move keeps, so
+                    // no link rewriting is needed (unlike a rename).
+                    Ok(_) => {
+                        state.tabs.rebase(&from, &to);
+                        if let Some(selected) = state.explorer.selected_item_path.clone() {
+                            if let Ok(rest) = selected.strip_prefix(&from) {
+                                state.explorer.selected_item_path = Some(if rest.as_os_str().is_empty() {
+                                    to.clone()
+                                } else {
+                                    to.join(rest)
+                                });
+                            }
+                        }
+                        state.explorer.refresh_entries(state.vault.entries());
+                        state.explorer.reveal_path(&to);
+                        state.workspace_dirty = true;
+                        Message::Toast(toast::Message::Create(Toast::success(
+                            "移動しました",
+                            Duration::from_secs(2),
+                        )))
+                    }
+                    Err(error) => Message::Toast(toast::Message::Create(Toast::error(
+                        &format!("移動できませんでした: {error}"),
+                        Duration::from_secs(3),
+                    ))),
+                });
+            }
+            Message::NewNotePrompt => {
+                if state.workspace == Workspace::File || state.splash_modal.visible {
+                    return None;
+                }
+                let dir = state.explorer.target_dir(&state.vault.path);
+                let relative = dir
+                    .strip_prefix(&state.vault.path)
+                    .ok()
+                    .map(|path| path.display().to_string())
+                    .filter(|path| !path.is_empty())
+                    .unwrap_or_else(|| "ルート".into());
+                let row = state.explorer.list_state.selected().unwrap_or(0) + 2;
+                let row = row.saturating_sub(state.explorer.list_state.offset());
+                if state.explorer.visibility == Visibility::Hidden {
+                    state.explorer.visibility = Visibility::Visible;
+                }
+                return Some(Message::Input(input::Message::Open(input::InputModalConfig {
+                    position: Position::new(2, row as u16),
+                    label: format!("新規ノート（{relative}）"),
+                    initial_input: String::new(),
+                    callback: input::Callback::CreateNote(dir),
+                })));
+            }
+            Message::OpenNote(path) => {
+                let content = match fs::read_to_string(&path) {
+                    Ok(content) => content,
+                    Err(error) => {
+                        return Some(Message::Toast(toast::Message::Create(Toast::error(
+                            &format!("開けませんでした: {error}"),
+                            Duration::from_secs(3),
+                        ))));
+                    }
+                };
+                let name = path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                state.explorer.reveal_path(&path);
+                return Some(Message::Batch(vec![
+                    Message::SelectNote(SelectedNote::new(&name, &path, &content)),
+                    Message::FocusPane(ActivePane::NoteEditor),
+                ]));
+            }
+            Message::FocusPane(pane) => {
+                state.explorer.set_active(false);
+                state.outline.set_active(false);
+                if let Some(editor) = state.tabs.active_editor_mut() {
+                    editor.set_active(false);
+                }
+                return Some(Message::SetActivePane(pane));
+            }
+            Message::FocusTab(index) => {
+                state.tabs.focus(index);
+                hydrate_active_tab(state, config);
+                sync_explorer_to_active_tab(state);
+                rebuild_outline(state, config);
+                state.workspace_dirty = true;
+                return Some(Message::FocusPane(ActivePane::NoteEditor));
+            }
+            Message::HistoryBack | Message::HistoryForward => {
+                let back = message == Message::HistoryBack;
+                let current = state.tabs.active_note().map(|note| note.path().to_path_buf());
+                let (from, to) = if back {
+                    (&mut state.history.back, &mut state.history.forward)
+                } else {
+                    (&mut state.history.forward, &mut state.history.back)
+                };
+                // Skip entries deleted or moved since they were visited.
+                let target = std::iter::from_fn(|| from.pop()).find(|path| path.exists());
+                let Some(target) = target else {
+                    return Some(Message::Toast(toast::Message::Create(Toast::info(
+                        if back { "これ以上戻れません" } else { "これ以上進めません" },
+                        Duration::from_secs(1),
+                    ))));
+                };
+                to.extend(current);
+                state.history.navigating = true;
+                return Some(Message::OpenNote(target));
+            }
+            Message::CopyNotePath => {
+                let path = state.tabs.active_note().map(|note| note.path().display().to_string());
+                return path.map(Message::CopyToClipboard);
+            }
+            Message::Paste(text) => return paste_message(state, text),
+            Message::Mouse(mouse) => return App::handle_mouse(config, state, mouse),
             Message::VaultSelectorModal(message) => {
                 return vault_selector_modal::update(&message, &mut state.vault_selector_modal);
             }
@@ -1854,8 +2644,12 @@ impl<'a> App<'a> {
 
         Header::new(&self.config.symbols, &state.theme, &state.tabs).render(header, buf);
 
+        // Below ~100 columns two fixed 35-column panes would squeeze the note
+        // to nothing, so side panes shrink with the terminal instead.
+        let widths = state.pane_widths;
+        let side_cap = (content.width / 3).max(config::PaneWidths::MIN);
         let outline_pane = if state.outline.is_open() {
-            Constraint::Length(35)
+            Constraint::Length(widths.outline.min(side_cap))
         } else {
             Constraint::Length(4)
         };
@@ -1864,7 +2658,10 @@ impl<'a> App<'a> {
             Workspace::Vault => {
                 let (left, right) = match state.explorer.visibility {
                     Visibility::Hidden => (Constraint::Length(4), Constraint::Fill(1)),
-                    Visibility::Visible => (Constraint::Length(35), Constraint::Fill(1)),
+                    Visibility::Visible => (
+                        Constraint::Length(widths.explorer.min(side_cap)),
+                        Constraint::Fill(1),
+                    ),
                     Visibility::FullWidth => (Constraint::Fill(1), Constraint::Length(0)),
                 };
                 let [explorer_pane, note, outline] =
@@ -1879,6 +2676,14 @@ impl<'a> App<'a> {
         };
 
         let theme = state.theme;
+        state.regions = Regions {
+            header,
+            content,
+            explorer: explorer_pane,
+            note,
+            outline,
+            hints: vec![],
+        };
 
         if let Some(explorer_pane) = explorer_pane {
             Explorer::new().render(explorer_pane, buf, &mut state.explorer);
@@ -1928,15 +2733,38 @@ impl<'a> App<'a> {
             .map(|editor| editor.mode())
             .unwrap_or_default();
 
+        let context = match state.active_component() {
+            ActivePane::Explorer => actions::Context::Explorer {
+                has_item: state.explorer.current_item().is_some(),
+            },
+            ActivePane::NoteEditor => actions::editor_context(
+                state.tabs.active_editor().map(|editor| &editor.view),
+            ),
+            ActivePane::Outline => actions::Context::Outline,
+            ActivePane::Input => actions::Context::Input,
+            ActivePane::Picker => actions::Context::Picker,
+            ActivePane::Confirm => actions::Context::Confirm,
+            _ => actions::Context::Other,
+        };
+        state.hints = actions::hints(&self.config, context);
+
         let mut status_bar_state = StatusBarState::new(
-            state.active_pane.into(),
+            state.active_component().into(),
             mode,
             word_count.into(),
             char_count.into(),
+        )
+        .with_hints(
+            state
+                .hints
+                .iter()
+                .map(|hint| (hint.key.clone(), hint.label))
+                .collect(),
         );
 
         let status_bar = StatusBar::new(&theme);
         status_bar.render(statusbar, buf, &mut status_bar_state);
+        state.regions.hints = status_bar_state.hint_areas;
 
         self.render_modals(area, buf, state);
         self.render_toasts(area, buf, state);
@@ -1988,6 +2816,16 @@ impl<'a> App<'a> {
         if state.help_modal.visible {
             let border_modal = self.config.symbols.border_modal.into();
             HelpModal::new(border_modal, theme).render(area, buf, &mut state.help_modal);
+        }
+
+        if state.picker.visible {
+            let border_modal = self.config.symbols.border_modal.into();
+            PickerModal::new(border_modal, theme).render(area, buf, &mut state.picker);
+        }
+
+        if state.confirm.visible {
+            let border_modal = self.config.symbols.border_modal.into();
+            ConfirmModal::new(border_modal, theme).render(area, buf, &mut state.confirm);
         }
 
         if state.unsaved_modal.is_visible() {
@@ -2374,5 +3212,390 @@ mod tests {
             press(&config, &mut state, KeyCode::Char('d')),
             Some(Message::UnsavedModal(unsaved_modal::Message::Discard))
         );
+    }
+}
+
+#[cfg(test)]
+mod ux_tests {
+    use std::sync::{Arc, Mutex};
+
+    use ratatui::{
+        backend::CrosstermBackend,
+        crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
+        layout::Rect,
+        Terminal, TerminalOptions, Viewport,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn raw_terminal() -> DefaultTerminal {
+        Terminal::with_options(
+            CrosstermBackend::new(std::io::stdout()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 120, 40)),
+            },
+        )
+        .unwrap()
+    }
+
+    fn terminal() -> Arc<Mutex<DefaultTerminal>> {
+        Arc::new(Mutex::new(raw_terminal()))
+    }
+
+    /// A vault on disk with `a.md`, `b.md`, `dir/c.md`, and the app state
+    /// pointing at it with the explorer focused.
+    fn vault_state(dir: &TempDir) -> AppState<'static> {
+        fs::write(dir.path().join("a.md"), "links to [[b]] here\n").unwrap();
+        fs::write(dir.path().join("b.md"), "# B\nbody\n").unwrap();
+        fs::create_dir(dir.path().join("dir")).unwrap();
+        fs::write(dir.path().join("dir/c.md"), "see [[B|alias]]\n").unwrap();
+        let vault = Vault {
+            name: "v".into(),
+            path: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let mut state = AppState {
+            is_running: true,
+            explorer: ExplorerState::new("v", vault.entries(), &Symbols::unicode()),
+            vault,
+            active_pane: ActivePane::Explorer,
+            screen_size: Size::new(120, 40),
+            ..Default::default()
+        };
+        state.explorer.set_active(true);
+        state
+    }
+
+    fn run<'a>(config: &Config, state: &mut AppState<'a>, message: Message<'a>) {
+        let terminal = terminal();
+        let mut next = Some(message);
+        while next.is_some() {
+            next = App::update(&terminal, config, state, next);
+        }
+    }
+
+    fn render(config: &Config<'static>, state: &mut AppState<'static>) {
+        // Rendering records click regions; mirror App::render without images.
+        let app_state = state.clone();
+        let app = App::new(
+            app_state,
+            config.clone(),
+            raw_terminal(),
+            ratatui_image::picker::Picker::halfblocks(),
+        );
+        let area = Rect::new(0, 0, 120, 40);
+        let mut buffer = Buffer::empty(area);
+        app.render_main(area, &mut buffer, state);
+    }
+
+    fn select_path(state: &mut AppState, path: &Path) {
+        let index = state
+            .explorer
+            .flat_items
+            .iter()
+            .position(|(item, _)| item.path() == path)
+            .unwrap();
+        state.explorer.list_state.select(Some(index));
+    }
+
+    #[test]
+    fn enter_on_a_note_opens_it_and_moves_focus_into_the_note() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        select_path(&mut state, &dir.path().join("a.md"));
+        run(&config, &mut state, Message::Explorer(explorer::Message::Enter));
+        assert_eq!(state.active_pane, ActivePane::NoteEditor);
+        assert_eq!(state.tabs.active_note().unwrap().name(), "a");
+    }
+
+    #[test]
+    fn delete_asks_first_and_only_y_moves_the_note_to_trash() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        let note = dir.path().join("a.md");
+        select_path(&mut state, &note);
+        run(&config, &mut state, Message::RequestDelete);
+        assert!(state.confirm.visible, "a confirmation must come first");
+        assert!(note.exists());
+
+        let x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        assert_eq!(App::handle_key_event(&config, &mut state, x), None);
+        let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        let message = App::handle_key_event(&config, &mut state, y);
+        run(&config, &mut state, message.unwrap());
+
+        assert!(!note.exists());
+        assert!(dir.path().join(".trash/a.md").exists());
+    }
+
+    #[test]
+    fn deleting_an_open_note_closes_its_tab() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        let note = dir.path().join("a.md");
+        run(&config, &mut state, Message::OpenNote(note.clone()));
+        assert_eq!(state.tabs.len(), 1);
+        run(&config, &mut state, Message::DeleteEntry(note));
+        assert_eq!(state.tabs.len(), 0);
+    }
+
+    #[test]
+    fn move_puts_the_note_in_the_folder_and_keeps_its_tab_pointing_at_it() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        let from = dir.path().join("a.md");
+        run(&config, &mut state, Message::OpenNote(from.clone()));
+        run(
+            &config,
+            &mut state,
+            Message::MoveEntry {
+                from: from.clone(),
+                to_dir: dir.path().join("dir"),
+            },
+        );
+        let to = dir.path().join("dir/a.md");
+        assert!(to.exists() && !from.exists());
+        assert_eq!(state.tabs.active_note().unwrap().path(), to);
+    }
+
+    #[test]
+    fn move_refuses_to_overwrite_a_same_named_file() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        fs::write(dir.path().join("dir/a.md"), "other").unwrap();
+        run(
+            &config,
+            &mut state,
+            Message::MoveEntry {
+                from: dir.path().join("a.md"),
+                to_dir: dir.path().join("dir"),
+            },
+        );
+        assert_eq!(fs::read_to_string(dir.path().join("dir/a.md")).unwrap(), "other");
+        assert!(dir.path().join("a.md").exists());
+    }
+
+    #[test]
+    fn back_and_forward_walk_visited_notes() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        let a = dir.path().join("a.md");
+        let b = dir.path().join("b.md");
+        run(&config, &mut state, Message::OpenNote(a.clone()));
+        run(&config, &mut state, Message::OpenNote(b.clone()));
+        run(&config, &mut state, Message::HistoryBack);
+        assert_eq!(state.tabs.active_note().unwrap().path(), a);
+        run(&config, &mut state, Message::HistoryForward);
+        assert_eq!(state.tabs.active_note().unwrap().path(), b);
+        run(&config, &mut state, Message::HistoryBack);
+        assert_eq!(state.tabs.active_note().unwrap().path(), a);
+    }
+
+    #[test]
+    fn backlinks_find_plain_and_aliased_wikilinks_but_not_the_note_itself() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        run(&config, &mut state, Message::OpenNote(dir.path().join("b.md")));
+        run(&config, &mut state, Message::OpenBacklinks);
+        let mut names: Vec<String> = state
+            .picker
+            .visible_items()
+            .map(|item| item.label.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a", "c"]);
+    }
+
+    #[test]
+    fn switcher_lists_every_note_and_opens_the_chosen_one() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        run(&config, &mut state, Message::OpenSwitcher);
+        assert_eq!(state.picker.visible_items().count(), 3);
+        run(&config, &mut state, Message::Picker(picker::Message::Char('c')));
+        run(&config, &mut state, Message::Picker(picker::Message::Accept));
+        assert_eq!(state.tabs.active_note().unwrap().name(), "c");
+        assert_eq!(state.active_pane, ActivePane::NoteEditor);
+    }
+
+    #[test]
+    fn new_note_prompt_creates_the_note_in_the_selected_folder() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        select_path(&mut state, &dir.path().join("dir"));
+        run(&config, &mut state, Message::NewNotePrompt);
+        assert_eq!(state.active_component(), ActivePane::Input);
+        run(&config, &mut state, Message::Paste("議事録".into()));
+        run(&config, &mut state, Message::Input(input::Message::Accept));
+        let created = dir.path().join("dir/議事録.md");
+        assert!(created.exists());
+        assert_eq!(state.tabs.active_note().unwrap().path(), created);
+    }
+
+    #[test]
+    fn one_esc_closes_the_name_prompt_without_creating_anything() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        run(&config, &mut state, Message::NewNotePrompt);
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let message = App::handle_key_event(&config, &mut state, esc).unwrap();
+        run(&config, &mut state, message);
+        assert_ne!(state.active_component(), ActivePane::Input);
+    }
+
+    #[test]
+    fn palette_runs_the_chosen_action_through_the_same_message() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        run(&config, &mut state, Message::OpenPalette);
+        assert!(state.picker.visible);
+        let wanted = state
+            .picker
+            .visible_items()
+            .position(|item| item.message == Message::OpenSwitcher)
+            .unwrap();
+        for _ in 0..wanted {
+            run(&config, &mut state, Message::Picker(picker::Message::Down));
+        }
+        run(&config, &mut state, Message::Picker(picker::Message::Accept));
+        assert!(state.picker.visible);
+        assert_eq!(state.picker.visible_items().count(), 3, "switcher is now open");
+    }
+
+    #[test]
+    fn palette_hides_item_actions_when_nothing_is_selected() {
+        let config = Config::default();
+        let items = actions::palette(
+            &config,
+            actions::PaletteContext {
+                has_note: false,
+                explorer_item: None,
+                editing: false,
+            },
+        );
+        assert!(items.iter().all(|item| item.message != Message::RequestDelete));
+        assert!(items.iter().all(|item| item.message != Message::OpenBacklinks));
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Message<'static> {
+        Message::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn clicking_an_explorer_row_previews_and_double_click_opens() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        render(&config, &mut state);
+        let list = state.explorer.list_area;
+        let row_of = |state: &AppState, name: &str| {
+            let index = state
+                .explorer
+                .flat_items
+                .iter()
+                .position(|(item, _)| item.path().ends_with(name))
+                .unwrap();
+            list.y + (index - state.explorer.list_state.offset()) as u16
+        };
+        let y = row_of(&state, "b.md");
+        run(&config, &mut state, mouse(MouseEventKind::Down(MouseButton::Left), list.x + 3, y));
+        assert_eq!(state.tabs.active_note().unwrap().name(), "b");
+        assert_eq!(state.active_pane, ActivePane::Explorer, "single click keeps focus in the tree");
+        run(&config, &mut state, mouse(MouseEventKind::Up(MouseButton::Left), list.x + 3, y));
+        run(&config, &mut state, mouse(MouseEventKind::Down(MouseButton::Left), list.x + 3, y));
+        assert_eq!(state.active_pane, ActivePane::NoteEditor);
+    }
+
+    #[test]
+    fn right_click_selects_the_row_before_opening_its_menu() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        render(&config, &mut state);
+        let list = state.explorer.list_area;
+        let index = state
+            .explorer
+            .flat_items
+            .iter()
+            .position(|(item, _)| item.path().ends_with("b.md"))
+            .unwrap();
+        let y = list.y + (index - state.explorer.list_state.offset()) as u16;
+        run(&config, &mut state, mouse(MouseEventKind::Down(MouseButton::Right), list.x + 3, y));
+        assert!(state.picker.visible);
+        assert!(state.explorer.current_item().unwrap().path().ends_with("b.md"));
+        assert!(state
+            .picker
+            .visible_items()
+            .any(|item| item.message == Message::RequestDelete));
+    }
+
+    #[test]
+    fn dragging_the_explorer_edge_resizes_it() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        render(&config, &mut state);
+        let edge = state.regions.explorer.unwrap().right() - 1;
+        let y = state.regions.content.y + 5;
+        run(&config, &mut state, mouse(MouseEventKind::Down(MouseButton::Left), edge, y));
+        run(&config, &mut state, mouse(MouseEventKind::Drag(MouseButton::Left), edge + 10, y));
+        assert_eq!(state.pane_widths.explorer, edge + 10 - state.regions.content.x + 1);
+        state.mouse.drag = None;
+    }
+
+    #[test]
+    fn clicking_a_status_hint_runs_its_action() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        render(&config, &mut state);
+        let index = state
+            .hints
+            .iter()
+            .position(|hint| hint.message == Message::OpenSwitcher)
+            .expect("explorer shows the switcher hint");
+        let area = state.regions.hints[index];
+        run(&config, &mut state, mouse(MouseEventKind::Down(MouseButton::Left), area.x + 1, area.y));
+        assert!(state.picker.visible);
+    }
+
+    #[test]
+    fn clicking_outside_a_menu_closes_it_without_running_anything() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        run(&config, &mut state, Message::OpenPalette);
+        render(&config, &mut state);
+        run(&config, &mut state, mouse(MouseEventKind::Down(MouseButton::Left), 0, 39));
+        assert!(!state.picker.visible);
+        assert!(!state.confirm.visible);
+    }
+
+    #[test]
+    fn paste_outside_a_text_field_is_ignored() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        // "d" would trigger delete if pasted text were replayed as key presses.
+        run(&config, &mut state, Message::Paste("dy".into()));
+        assert!(!state.confirm.visible);
+        assert!(dir.path().join("a.md").exists());
     }
 }

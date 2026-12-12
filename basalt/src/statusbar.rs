@@ -1,10 +1,12 @@
 use ratatui::{
     buffer::Buffer,
-    layout::{Constraint, Flex, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Style, Stylize},
     text::{Line, Span, Text},
     widgets::{Block, StatefulWidget, Widget},
 };
+
+use unicode_width::UnicodeWidthStr;
 
 use crate::{config::Theme, note_editor::state::Mode};
 
@@ -45,6 +47,11 @@ pub struct StatusBarState<'a> {
     mode: Mode,
     word_count: usize,
     char_count: usize,
+    /// `(key, label)` pairs, most important first; the tail is dropped when
+    /// the bar is too narrow.
+    hints: Vec<(String, &'static str)>,
+    /// Where each drawn hint landed, index-aligned with `hints`.
+    pub hint_areas: Vec<Rect>,
 }
 
 impl<'a> StatusBarState<'a> {
@@ -59,7 +66,14 @@ impl<'a> StatusBarState<'a> {
             mode,
             word_count,
             char_count,
+            hints: vec![],
+            hint_areas: vec![],
         }
+    }
+
+    pub fn with_hints(mut self, hints: Vec<(String, &'static str)>) -> Self {
+        self.hints = hints;
+        self
     }
 }
 
@@ -82,53 +96,47 @@ impl<'a> StatefulWidget for StatusBar<'a> {
             .style(Style::new().bg(bar.background))
             .render(area, buf);
 
+        let counts = format!("{}字 · {}語 ", state.char_count, state.word_count);
+        let counts_width = (counts.width() as u16).min(STATUSBAR_RIGHT_WIDTH);
         let [left, right] = Layout::horizontal([
             Constraint::Fill(1),
-            Constraint::Length(STATUSBAR_RIGHT_WIDTH),
+            Constraint::Length(counts_width),
         ])
-        .flex(Flex::SpaceBetween)
         .areas(area);
 
-        // A rectangular mode block, then the active pane name.
         let mode = state.mode;
         let mode_color = mode.color(self.theme);
-        let status = Line::from(vec![
+        let mut spans = vec![
             Span::from(format!(" {} ", mode.label()))
                 .fg(legible_over(mode_color, self.theme))
                 .bg(mode_color)
                 .bold(),
-            Span::from(format!("  {}", state.active_component_name))
+            Span::from(format!(" {} ", state.active_component_name))
                 .fg(bar.foreground)
                 .bold(),
-        ]);
-        Text::from(status).render(left, buf);
+        ];
+        let mut x = left.x + spans.iter().map(|span| span.width() as u16).sum::<u16>();
 
-        let [word_count, char_count] =
-            Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)])
-                .flex(Flex::End)
-                .areas(right);
+        state.hint_areas.clear();
+        for (key, label) in &state.hints {
+            let key_text = format!(" {key}");
+            let label_text = format!(" {label} ");
+            let width = (key_text.width() + label_text.width()) as u16;
+            // Never draw half a hint: a clipped hint is a click target whose
+            // action the user cannot read.
+            if x + width > left.right() {
+                break;
+            }
+            state.hint_areas.push(Rect::new(x, area.y, width, 1));
+            spans.push(Span::from(key_text).fg(self.theme.accent).bold());
+            spans.push(Span::from(label_text).fg(bar.foreground));
+            x += width;
+        }
+        Line::from(spans).render(left, buf);
 
-        Text::from(
-            format!(
-                "{} word{}",
-                state.word_count,
-                if state.word_count == 1 { "" } else { "s" }
-            )
-            .fg(bar.foreground),
-        )
-        .right_aligned()
-        .render(word_count, buf);
-
-        Text::from(
-            format!(
-                "{} char{}",
-                state.char_count,
-                if state.char_count == 1 { "" } else { "s" }
-            )
-            .fg(bar.foreground),
-        )
-        .right_aligned()
-        .render(char_count, buf);
+        Text::from(counts.fg(bar.foreground))
+            .right_aligned()
+            .render(right, buf);
     }
 }
 

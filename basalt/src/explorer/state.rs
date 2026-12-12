@@ -43,6 +43,9 @@ pub struct ExplorerState {
     pub(crate) theme: Theme,
 
     pub(crate) editing: bool,
+
+    /// Where the list rows were last drawn, for mapping mouse clicks to rows.
+    pub(crate) list_area: ratatui::layout::Rect,
 }
 
 impl ExplorerState {
@@ -452,6 +455,88 @@ impl ExplorerState {
                 true
             }
         }
+    }
+
+    /// Collapses the selected folder, or when it is already collapsed (or a
+    /// note), moves the selection to the folder that contains it.
+    pub fn collapse_or_parent(&mut self) {
+        let Some(index) = self.list_state.selected() else {
+            return;
+        };
+        if let Some((Item::Directory { expanded: true, path, .. }, _)) = self.flat_items.get(index)
+        {
+            let path = path.clone();
+            let items: Vec<Item> = self
+                .items
+                .iter()
+                .map(|item| Self::toggle_item_in_tree(item, &path, false))
+                .collect();
+            self.flatten_with_items(&items);
+            return;
+        }
+        let depth = self.flat_items.get(index).map(|(_, depth)| *depth).unwrap_or(0);
+        if depth == 0 {
+            return;
+        }
+        let parent = self.flat_items[..index]
+            .iter()
+            .rposition(|(item, item_depth)| {
+                *item_depth + 1 == depth && matches!(item, Item::Directory { .. })
+            });
+        if let Some(parent) = parent {
+            self.list_state.select(Some(parent));
+        }
+    }
+
+    /// Expands the selected folder without collapsing an already open one.
+    /// Returns `true` when the selection is a note instead.
+    pub fn expand_or_is_note(&mut self) -> bool {
+        match self.current_item() {
+            Some(Item::Directory { expanded: false, .. }) => {
+                self.open();
+                false
+            }
+            Some(Item::Directory { .. }) => false,
+            Some(Item::File { .. }) => true,
+            None => false,
+        }
+    }
+
+    /// Selects the row drawn at `row` (0 = first visible row).
+    pub fn select_visible_row(&mut self, row: u16) -> bool {
+        let index = self.list_state.offset() + usize::from(row);
+        if index < self.flat_items.len() {
+            self.list_state.select(Some(index));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The folder new notes go to: the selected folder, the selected note's
+    /// folder, or `root`.
+    pub fn target_dir(&self, root: &Path) -> PathBuf {
+        match self.current_item() {
+            Some(Item::Directory { path, .. }) => path.clone(),
+            Some(Item::File { note, .. }) => {
+                note.path().parent().unwrap_or(root).to_path_buf()
+            }
+            None => root.to_path_buf(),
+        }
+    }
+
+    pub fn directories(&self) -> Vec<PathBuf> {
+        fn walk(items: &[Item], out: &mut Vec<PathBuf>) {
+            for item in items {
+                if let Item::Directory { path, items, .. } = item {
+                    out.push(path.clone());
+                    walk(items, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.items, &mut out);
+        out
     }
 
     pub fn current_item(&self) -> Option<&Item> {

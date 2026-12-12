@@ -141,6 +141,8 @@ enum InputMode {
 pub enum Callback {
     RenameDir(Directory),
     RenameNote(Note),
+    /// Create a note with the typed name inside this folder.
+    CreateNote(std::path::PathBuf),
 }
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -212,6 +214,7 @@ impl InputModalState {
                         .ok()
                         .map(|d| (original_path, d.path().to_path_buf()))
                 }
+                Callback::CreateNote(_) => None,
             }
         } else {
             None
@@ -269,6 +272,7 @@ pub enum Message {
     KeyEvent(KeyEvent),
     Cancel,
     EditMode,
+    Paste(String),
 }
 
 pub fn update<'a>(message: Message, state: &mut InputModalState) -> Option<AppMessage<'a>> {
@@ -296,13 +300,14 @@ pub fn update<'a>(message: Message, state: &mut InputModalState) -> Option<AppMe
         Message::DeleteWordForward => state.text.delete_word_forward(),
         Message::DeleteToLineStart => state.text.delete_to_line_start(),
         Message::DeleteToLineEnd => state.text.delete_to_line_end(),
-        Message::Cancel => match state.input_mode {
-            InputMode::Editing => state.input_mode = InputMode::Normal,
-            InputMode::Normal => {
-                state.toggle_visibility();
-                return Some(AppMessage::SetActivePane(ActivePane::Explorer));
-            }
-        },
+        // One Esc closes: a first Esc that only leaves "edit mode" looks like
+        // nothing happened and invites a second Esc that lands somewhere else.
+        Message::Cancel => {
+            state.input_mode = InputMode::Normal;
+            state.callback = None;
+            state.visible = false;
+            return Some(AppMessage::SetActivePane(ActivePane::Explorer));
+        }
         Message::EditMode => {
             state.input_mode = InputMode::Editing;
         }
@@ -311,6 +316,37 @@ pub fn update<'a>(message: Message, state: &mut InputModalState) -> Option<AppMe
                 state.insert_char(c);
             }
             KeyCode::Enter => {
+                if let Some(Callback::CreateNote(dir)) = state.callback.clone() {
+                    let name = state.text.value().trim().to_string();
+                    if name.is_empty() {
+                        return Some(AppMessage::Input(Message::Cancel));
+                    }
+                    state.callback = None;
+                    state.input_mode = InputMode::Normal;
+                    state.visible = false;
+                    return Some(match basalt_core::obsidian::create_note(&dir, &name) {
+                        Ok(note) => {
+                            let path = note.path().to_path_buf();
+                            AppMessage::Batch(vec![
+                                AppMessage::RefreshVault {
+                                    rename: None,
+                                    select: Some(path.clone()),
+                                },
+                                AppMessage::OpenNote(path),
+                                AppMessage::NoteEditor(crate::note_editor::Message::EditView),
+                            ])
+                        }
+                        Err(error) => AppMessage::Batch(vec![
+                            AppMessage::SetActivePane(ActivePane::Explorer),
+                            AppMessage::Toast(crate::toast::Message::Create(
+                                crate::toast::Toast::error(
+                                    &format!("作成できませんでした: {error}"),
+                                    std::time::Duration::from_secs(3),
+                                ),
+                            )),
+                        ]),
+                    });
+                }
                 if state.modified() {
                     let rename = state.run_callback();
                     state.input_mode = InputMode::Normal;
@@ -339,7 +375,16 @@ pub fn update<'a>(message: Message, state: &mut InputModalState) -> Option<AppMe
             return Some(AppMessage::SetActivePane(ActivePane::Input));
         }
         Message::Delete => state.delete_char(),
-        _ => {}
+        Message::Accept => {
+            return update(
+                Message::KeyEvent(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                state,
+            );
+        }
+        Message::Paste(text) => text
+            .chars()
+            .filter(|character| !character.is_control())
+            .for_each(|character| state.insert_char(character)),
     }
 
     None
