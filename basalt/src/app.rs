@@ -1344,7 +1344,12 @@ impl<'a> App<'a> {
                     .and_then(|_| completion::handle_key_event(key_event, &state.completion))
                     .map(Message::Completion)
                     .or_else(|| {
-                        note_editor::handle_editing_event(key_event).map(Message::NoteEditor)
+                        let vim_mode = state.tabs.active_editor().is_some_and(|e| e.vim_mode());
+                        match vim_mode {
+                            true => note_editor::handle_editing_event(key_event),
+                            false => note_editor::handle_modeless_editing_event(key_event),
+                        }
+                        .map(Message::NoteEditor)
                     })
             }
             ActivePane::Input if state.input_modal.is_editing() => {
