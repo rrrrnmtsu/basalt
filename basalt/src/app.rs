@@ -163,6 +163,8 @@ struct History {
 enum Drag {
     ExplorerEdge,
     OutlineEdge,
+    /// Selecting text in the note from the last click.
+    Editor,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -965,21 +967,7 @@ fn paste_message<'a>(state: &AppState, text: String) -> Option<Message<'a>> {
                 .active_editor()
                 .is_some_and(|editor| editor.is_editing()) =>
         {
-            Some(Message::Batch(
-                text.chars()
-                    .filter(|character| *character != '\r')
-                    .map(|character| {
-                        let code = match character {
-                            '\n' => KeyCode::Enter,
-                            other => KeyCode::Char(other),
-                        };
-                        Message::NoteEditor(note_editor::Message::KeyEvent(KeyEvent::new(
-                            code,
-                            KeyModifiers::NONE,
-                        )))
-                    })
-                    .collect(),
-            ))
+            Some(Message::NoteEditor(note_editor::Message::InsertText(text)))
         }
         _ => None,
     }
@@ -1755,6 +1743,12 @@ impl<'a> App<'a> {
                             .saturating_sub(position.x)
                             .clamp(config::PaneWidths::MIN, max);
                     }
+                    Some(Drag::Editor) => {
+                        return Some(Message::NoteEditor(note_editor::Message::MouseDrag {
+                            col: position.x,
+                            row: position.y,
+                        }));
+                    }
                     None => {}
                 }
                 return None;
@@ -1901,22 +1895,39 @@ impl<'a> App<'a> {
         clicks: u8,
         wheel: i32,
     ) -> Option<Message<'a>> {
-        let _ = clicks;
         if wheel != 0 {
-            let amount = if wheel < 0 {
-                note_editor::Message::ScrollUp(ScrollAmount::One)
-            } else {
-                note_editor::Message::ScrollDown(ScrollAmount::One)
-            };
-            return Some(Message::Batch(vec![Message::NoteEditor(amount); 3]));
+            return Some(Message::NoteEditor(note_editor::Message::MouseScroll(wheel)));
         }
+        let editor = state.tabs.active_editor()?;
+        let editing = editor.is_editing();
+        let (col, row) = (position.x, position.y);
+        let focus = Message::FocusPane(ActivePane::NoteEditor);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                Some(Message::FocusPane(ActivePane::NoteEditor))
+                state.mouse.drag = Some(Drag::Editor);
+                // Reading view behaves like a rendered page: a click on a link
+                // follows it. In the editor a click must place the cursor
+                // inside the link text instead, so there it takes Ctrl/Cmd.
+                let follow = !editing
+                    || mouse.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+                if clicks == 1 && follow && editor.link_at(col, row).is_some() {
+                    state.mouse.drag = None;
+                    return Some(Message::Batch(vec![
+                        focus,
+                        Message::NoteEditor(note_editor::Message::MouseFollowLink { col, row }),
+                    ]));
+                }
+                let click = match clicks {
+                    2 => note_editor::Message::MouseDoubleClick { col, row },
+                    3 => note_editor::Message::MouseTripleClick { col, row },
+                    _ => note_editor::Message::MouseClick { col, row },
+                };
+                Some(Message::Batch(vec![focus, Message::NoteEditor(click)]))
             }
             MouseEventKind::Down(MouseButton::Right) => {
-                let editing = state.tabs.active_editor().is_some_and(|editor| editor.is_editing());
-                let items = actions::editor_menu(config, editing, None, None);
+                let link = editor.link_at(col, row);
+                let selection = editor.selected_text().filter(|text| !text.is_empty());
+                let items = actions::editor_menu(config, editing, link, selection);
                 state.picker.open(Spec {
                     title: String::new(),
                     items,
@@ -1924,7 +1935,7 @@ impl<'a> App<'a> {
                     placement: Placement::At(position),
                     empty_text: String::new(),
                 });
-                Some(Message::FocusPane(ActivePane::NoteEditor))
+                Some(focus)
             }
             _ => None,
         }
@@ -3299,7 +3310,7 @@ mod ux_tests {
         }
     }
 
-    fn render(config: &Config<'static>, state: &mut AppState<'static>) {
+    fn render(config: &Config<'static>, state: &mut AppState<'static>) -> Buffer {
         // Rendering records click regions; mirror App::render without images.
         let app_state = state.clone();
         let app = App::new(
@@ -3311,6 +3322,20 @@ mod ux_tests {
         let area = Rect::new(0, 0, 120, 40);
         let mut buffer = Buffer::empty(area);
         app.render_main(area, &mut buffer, state);
+        buffer
+    }
+
+    /// The screen cell where `text` is drawn inside `area`.
+    fn drawn_at(buffer: &Buffer, area: Rect, text: &str) -> (u16, u16) {
+        for row in area.y..area.bottom() {
+            let line: String = (area.x..area.right())
+                .map(|col| buffer[(col, row)].symbol().to_string())
+                .collect();
+            if let Some(byte) = line.find(text) {
+                return (area.x + line[..byte].chars().count() as u16, row);
+            }
+        }
+        panic!("{text:?} is not drawn");
     }
 
     fn select_path(state: &mut AppState, path: &Path) {
@@ -3610,6 +3635,74 @@ mod ux_tests {
         run(&config, &mut state, mouse(MouseEventKind::Down(MouseButton::Left), 0, 39));
         assert!(!state.picker.visible);
         assert!(!state.confirm.visible);
+    }
+
+    /// Opens `name` in a 120x40 frame and returns the note's text area.
+    fn open_and_render(
+        config: &Config<'static>,
+        state: &mut AppState<'static>,
+        dir: &TempDir,
+        name: &str,
+    ) -> Rect {
+        run(config, state, Message::OpenNote(dir.path().join(name)));
+        render(config, state);
+        state.tabs.active_editor().unwrap().text_area
+    }
+
+    #[test]
+    fn clicking_a_link_in_reading_view_opens_its_note() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let mut state = vault_state(&dir);
+        run(&config, &mut state, Message::OpenNote(dir.path().join("a.md")));
+        let buffer = render(&config, &mut state);
+        let area = state.tabs.active_editor().unwrap().text_area;
+        let (col, row) = drawn_at(&buffer, area, "to b here");
+        let col = col + 3;
+        run(&config, &mut state, mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        assert_eq!(state.tabs.active_note().unwrap().name(), "b");
+    }
+
+    #[test]
+    fn dragging_in_the_editor_selects_text_and_paste_replaces_it() {
+        let dir = TempDir::new().unwrap();
+        let config = Config {
+            experimental_editor: true,
+            ..Config::default()
+        };
+        let mut state = vault_state(&dir);
+        run(&config, &mut state, Message::OpenNote(dir.path().join("b.md")));
+        run(&config, &mut state, Message::NoteEditor(note_editor::Message::EditView));
+        let buffer = render(&config, &mut state);
+        let area = state.tabs.active_editor().unwrap().text_area;
+        let (col, row) = drawn_at(&buffer, area, "body");
+        run(&config, &mut state, mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        run(&config, &mut state, mouse(MouseEventKind::Drag(MouseButton::Left), col + 4, row));
+        run(&config, &mut state, mouse(MouseEventKind::Up(MouseButton::Left), col + 4, row));
+        assert_eq!(
+            state.tabs.active_editor().unwrap().selected_text().as_deref(),
+            Some("body")
+        );
+        run(&config, &mut state, Message::Paste("本文".into()));
+        assert!(state.tabs.active_editor().unwrap().live_content().contains("本文"));
+        assert!(!state.tabs.active_editor().unwrap().live_content().contains("body"));
+    }
+
+    #[test]
+    fn wheel_over_the_note_scrolls_it_not_the_file_list() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::default();
+        let long: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        fs::write(dir.path().join("long.md"), long).unwrap();
+        let mut state = vault_state(&dir);
+        state.explorer = ExplorerState::new("v", state.vault.entries(), &Symbols::unicode());
+        let area = open_and_render(&config, &mut state, &dir, "long.md");
+        let selected_before = state.explorer.list_state.selected();
+        run(&config, &mut state, mouse(MouseEventKind::ScrollDown, area.x + 2, area.y + 2));
+        render(&config, &mut state);
+        let editor = state.tabs.active_editor().unwrap();
+        assert!(editor.viewport().top() > 0, "the note scrolled");
+        assert_eq!(state.explorer.list_state.selected(), selected_before);
     }
 
     #[test]

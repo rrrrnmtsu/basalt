@@ -130,6 +130,11 @@ pub fn hints<'a>(config: &Config<'_>, context: Context) -> Vec<Hint<'a>> {
             Hint {
                 key: "^C/^X/^V".into(),
                 label: "コピー/切取/貼付",
+                message: Message::NoteEditor(note_editor::Message::Copy),
+            },
+            Hint {
+                key: "S-矢印".into(),
+                label: "選択",
                 message: Message::Batch(vec![]),
             },
             Hint {
@@ -400,8 +405,17 @@ pub fn editor_menu<'a>(
     }
     if editing {
         items.extend([
-            entry(config, "保存", "", Message::NoteEditor(note_editor::Message::Save)),
-            entry(config, "閲覧に戻る", "", Message::NoteEditor(note_editor::Message::Exit)),
+            entry(config, "切り取り", "^X", Message::NoteEditor(note_editor::Message::Cut)),
+            entry(
+                config,
+                "貼り付け",
+                "^V",
+                Message::NoteEditor(note_editor::Message::PasteClipboard),
+            ),
+            entry(config, "すべて選択", "^L", Message::NoteEditor(note_editor::Message::SelectAll)),
+            entry(config, "元に戻す", "^Z", Message::NoteEditor(note_editor::Message::Undo)),
+            entry(config, "保存", "^S", Message::NoteEditor(note_editor::Message::Save)),
+            entry(config, "閲覧に戻る", "Esc", Message::NoteEditor(note_editor::Message::Exit)),
         ]);
     } else if config.experimental_editor {
         items.push(entry(
