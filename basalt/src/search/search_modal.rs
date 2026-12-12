@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use unicode_width::UnicodeWidthStr;
+
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Constraint, Flex, Layout, Rect},
@@ -46,7 +48,9 @@ impl SearchModal {
         ])
         .render(area, buf);
 
-        let cursor_x = area.x + self.prompt.chars().count() as u16 + state.query.cursor() as u16;
+        // Display columns, not chars: each Japanese character takes two.
+        let typed: String = state.query.value().chars().take(state.query.cursor()).collect();
+        let cursor_x = area.x + self.prompt.width() as u16 + typed.width() as u16;
         if cursor_x < area.right() {
             buf.set_style(
                 Rect::new(cursor_x, area.y, 1, 1),

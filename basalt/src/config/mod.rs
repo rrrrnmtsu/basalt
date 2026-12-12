@@ -65,14 +65,27 @@ impl ConfigSection<'_> {
         self.key_bindings.get(&s).cloned()
     }
 
-    /// The shortest key bound to `message`, for showing it next to an action.
+    /// The key to show next to an action: `preferred` when it is one of the
+    /// keys bound to `message` (so a hint says ↵ rather than an alias like
+    /// `gd`), otherwise the shortest binding.
     pub fn key_for(&self, message: &Message<'_>) -> Option<String> {
-        self.key_bindings
+        self.key_for_preferring(message, "")
+    }
+
+    pub fn key_for_preferring(&self, message: &Message<'_>, preferred: &str) -> Option<String> {
+        let keys: Vec<String> = self
+            .key_bindings
             .iter()
             .filter(|(_, bound)| *bound == message)
-            .map(|(key, _)| key)
-            .min_by_key(|key| (key.chars().count(), key.contains('-')))
-            .map(|key| pretty_key(key))
+            .map(|(key, _)| pretty_key(key))
+            .collect();
+        keys.iter()
+            .find(|key| *key == preferred)
+            .or_else(|| {
+                keys.iter()
+                    .min_by_key(|key| (key.chars().count(), key.contains('-')))
+            })
+            .cloned()
     }
 
     pub fn is_sequence_prefix(&self, keys: &[Keystroke]) -> bool {
@@ -87,6 +100,13 @@ impl ConfigSection<'_> {
 /// Renders a binding the way people write it: `control-p` → `^P`, the space
 /// leader chord `Spaces` → `Space s`.
 pub fn pretty_key(key: &str) -> String {
+    // crossterm names keys after the platform: on macOS Backspace prints as
+    // "Delete" and forward-delete as "Fwd Del".
+    let platform: &[(&str, &str)] = if cfg!(target_os = "macos") {
+        &[("Fwd_Del", "Del"), ("Delete", "⌫")]
+    } else {
+        &[("Delete", "Del")]
+    };
     let named = [
         ("shift-Back_Tab", "S-Tab"),
         ("shift+control-", "S-^"),
@@ -104,7 +124,7 @@ pub fn pretty_key(key: &str) -> String {
         ("Page_Down", "PgDn"),
     ];
     let mut out = key.to_string();
-    for (from, to) in named {
+    for (from, to) in platform.iter().copied().chain(named) {
         out = out.replace(from, to);
     }
     // `^p` reads better as `^P`, like every terminal manual writes it.
@@ -902,6 +922,10 @@ mod key_display_tests {
         assert_eq!(pretty_key("control-p"), "^P");
         assert_eq!(pretty_key("Spaces"), "Space s");
         assert_eq!(pretty_key("Return"), "↵");
+        if cfg!(target_os = "macos") {
+            assert_eq!(pretty_key("Delete"), "⌫", "macOS Backspace");
+            assert_eq!(pretty_key("Fwd_Del"), "Del");
+        }
         assert_eq!(pretty_key("shift-Back_Tab"), "S-Tab");
         assert_eq!(pretty_key("shift+control-Up"), "S-^↑");
     }

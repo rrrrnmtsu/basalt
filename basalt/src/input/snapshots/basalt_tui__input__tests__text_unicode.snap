@@ -4,6 +4,6 @@ expression: terminal.backend()
 ---
 "╭ Input: ────────────────────╮"
 "│ café 世界 🎉               │" Hidden by multi-width symbols: [(8, " "), (10, " "), (13, " ")]
-"╰ Editing ───────────────────╯"
+"╰ ↵ 決定  Esc 中止 ──────────╯" Hidden by multi-width symbols: [(5, " "), (7, " "), (15, " "), (17, " ")]
 "                              "
 "                              "

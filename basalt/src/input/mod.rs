@@ -506,8 +506,11 @@ impl StatefulWidget for Input {
             InputMode::Normal => self.theme.error,
         };
 
-        let mode = format!("{:?}", state.input_mode)
-            .fg(mode_color)
+        let mode = match state.input_mode {
+            InputMode::Editing => "↵ 決定  Esc 中止",
+            InputMode::Normal => "i 入力",
+        }
+        .fg(mode_color)
             .bold()
             .italic();
 

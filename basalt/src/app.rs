@@ -2698,6 +2698,25 @@ impl<'a> App<'a> {
                 empty.set_theme(&theme);
                 empty.set_active(state.active_pane == ActivePane::NoteEditor);
                 NoteEditor::default().render(note, buf, &mut empty);
+                // An empty pane gives no hint how to fill it.
+                let lines = [
+                    "ノートが開かれていません",
+                    "",
+                    "Ctrl+P  名前で開く      /  全文検索",
+                    "n       新規ノート      :  コマンド一覧",
+                    "左の一覧をクリックでも開けます",
+                ];
+                let height = lines.len() as u16;
+                let [_, middle, _] = Layout::vertical([
+                    Constraint::Fill(1),
+                    Constraint::Length(height),
+                    Constraint::Fill(1),
+                ])
+                .areas(note);
+                Paragraph::new(lines.map(Line::from).to_vec())
+                    .centered()
+                    .style(Style::new().fg(theme.muted))
+                    .render(middle, buf);
             }
         }
         let mut images = self.images.borrow_mut();

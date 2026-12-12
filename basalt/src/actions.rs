@@ -43,7 +43,7 @@ fn hint<'a>(
 ) -> Hint<'a> {
     let key = sections
         .iter()
-        .find_map(|section| section.key_for(&message))
+        .find_map(|section| section.key_for_preferring(&message, fallback))
         .unwrap_or_else(|| fallback.to_string());
     Hint {
         key,
