@@ -17,7 +17,9 @@ use crate::config::Theme;
 pub struct VaultSelectorState<'a> {
     pub(crate) selected_item_index: Option<usize>,
     pub(crate) items: Vec<&'a Vault>,
-    list_state: ListState,
+    pub(crate) list_state: ListState,
+    pub(crate) rows: Rect,
+    pub(crate) panel: Rect,
 }
 
 impl<'a> VaultSelectorState<'a> {
@@ -25,6 +27,8 @@ impl<'a> VaultSelectorState<'a> {
         VaultSelectorState {
             items,
             selected_item_index: None,
+            rows: Rect::default(),
+            panel: Rect::default(),
             list_state: ListState::default().with_selected(Some(0)),
         }
     }
@@ -81,6 +85,8 @@ impl<'a> StatefulWidget for VaultSelector<'a> {
     type State = VaultSelectorState<'a>;
 
     fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
+        state.panel = area;
+        state.rows = Block::bordered().inner(area);
         let items: Vec<ListItem> = state
             .items
             .iter()

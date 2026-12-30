@@ -28,6 +28,8 @@ pub enum Visibility {
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ExplorerState {
+    pub(crate) stars: HashSet<PathBuf>,
+    pub(crate) browsing: bool,
     pub(crate) title: String,
     pub(crate) selected_note: Option<Note>,
     pub(crate) selected_item_index: Option<usize>,
@@ -51,42 +53,6 @@ pub struct ExplorerState {
 impl ExplorerState {
     pub fn set_theme(&mut self, theme: &Theme) {
         self.theme = *theme;
-    }
-}
-
-/// Calculates the vertical offset of list items in rows.
-///
-/// When the selected item is near the end of the list and there aren't enough items
-/// remaining to keep the selection vertically centered, we shift the offset to show
-/// as many trailing items as possible instead of centering the selection.
-///
-/// This prevents empty lines from appearing at the bottom of the list when the
-/// selection moves toward the end.
-///
-/// Without this check, you'd see output like:
-/// ╭────────╮
-/// │ 3 item │
-/// │>4 item │
-/// │ 5 item │
-/// │        │
-/// ╰────────╯
-///
-/// With this check, the list scrolls up to fill the remaining space:
-/// ╭────────╮
-/// │ 2 item │
-/// │ 3 item │
-/// │>4 item │
-/// │ 5 item │
-/// ╰────────╯
-///
-/// The goal is to avoid showing unnecessary blank rows and to maximize visible items.
-fn calculate_offset(row: usize, items_count: usize, window_height: usize) -> usize {
-    let half = window_height / 2;
-
-    if row + half > items_count.saturating_sub(1) {
-        items_count.saturating_sub(window_height)
-    } else {
-        row.saturating_sub(half)
     }
 }
 
@@ -201,6 +167,24 @@ impl ExplorerState {
         self.selected_item_path = picked;
     }
 
+    pub(crate) fn restore_dirs(&mut self, dirs: &HashSet<PathBuf>) {
+        fn visit(items: &mut [Item], dirs: &HashSet<PathBuf>) {
+            for item in items {
+                if let Item::Directory {
+                    path,
+                    expanded,
+                    items,
+                    ..
+                } = item
+                {
+                    *expanded = dirs.contains(path);
+                    visit(items, dirs)
+                }
+            }
+        }
+        visit(&mut self.items, dirs);
+        self.flatten_with_sort(self.sort);
+    }
     fn rebuild(&mut self, entries: Vec<VaultEntry>) {
         let expanded_dirs: HashSet<PathBuf> = self
             .flat_items
@@ -266,6 +250,7 @@ impl ExplorerState {
     }
 
     pub fn reveal_path(&mut self, path: &Path) {
+        self.browsing = false;
         if self.select_path(path) {
             return;
         }
@@ -350,19 +335,32 @@ impl ExplorerState {
     }
 
     pub fn update_offset_mut(&mut self, window_height: usize) -> &Self {
-        if !self.items.is_empty() {
-            let idx = self.list_state.selected().unwrap_or_default();
-            let items_count = self.items.len();
-
-            let offset = calculate_offset(idx, items_count, window_height);
-
-            let list_state = &mut self.list_state;
-            *list_state.offset_mut() = offset;
+        let height = window_height.max(1);
+        let limit = self.flat_items.len().saturating_sub(height);
+        let mut start = self.list_state.offset().min(limit);
+        if !self.browsing {
+            if let Some(row) = self.list_state.selected() {
+                start = start
+                    .clamp((row + 1).saturating_sub(height), row)
+                    .min(limit);
+            }
         }
-
+        *self.list_state.offset_mut() = start;
         self
     }
-
+    pub(crate) fn scroll_view(&mut self, delta: i32) {
+        let max = self
+            .flat_items
+            .len()
+            .saturating_sub(self.list_area.height as usize);
+        let next = self
+            .list_state
+            .offset()
+            .saturating_add_signed(delta as isize)
+            .min(max);
+        *self.list_state.offset_mut() = next;
+        self.browsing = true;
+    }
     fn toggle_item_in_tree(item: &Item, identifier: &Path, always_open: bool) -> Item {
         let item = item.clone();
 
@@ -463,7 +461,14 @@ impl ExplorerState {
         let Some(index) = self.list_state.selected() else {
             return;
         };
-        if let Some((Item::Directory { expanded: true, path, .. }, _)) = self.flat_items.get(index)
+        if let Some((
+            Item::Directory {
+                expanded: true,
+                path,
+                ..
+            },
+            _,
+        )) = self.flat_items.get(index)
         {
             let path = path.clone();
             let items: Vec<Item> = self
@@ -474,7 +479,11 @@ impl ExplorerState {
             self.flatten_with_items(&items);
             return;
         }
-        let depth = self.flat_items.get(index).map(|(_, depth)| *depth).unwrap_or(0);
+        let depth = self
+            .flat_items
+            .get(index)
+            .map(|(_, depth)| *depth)
+            .unwrap_or(0);
         if depth == 0 {
             return;
         }
@@ -492,7 +501,9 @@ impl ExplorerState {
     /// Returns `true` when the selection is a note instead.
     pub fn expand_or_is_note(&mut self) -> bool {
         match self.current_item() {
-            Some(Item::Directory { expanded: false, .. }) => {
+            Some(Item::Directory {
+                expanded: false, ..
+            }) => {
                 self.open();
                 false
             }
@@ -504,6 +515,7 @@ impl ExplorerState {
 
     /// Selects the row drawn at `row` (0 = first visible row).
     pub fn select_visible_row(&mut self, row: u16) -> bool {
+        self.browsing = false;
         let index = self.list_state.offset() + usize::from(row);
         if index < self.flat_items.len() {
             self.list_state.select(Some(index));
@@ -518,9 +530,7 @@ impl ExplorerState {
     pub fn target_dir(&self, root: &Path) -> PathBuf {
         match self.current_item() {
             Some(Item::Directory { path, .. }) => path.clone(),
-            Some(Item::File { note, .. }) => {
-                note.path().parent().unwrap_or(root).to_path_buf()
-            }
+            Some(Item::File { note, .. }) => note.path().parent().unwrap_or(root).to_path_buf(),
             None => root.to_path_buf(),
         }
     }

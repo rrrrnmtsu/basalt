@@ -53,6 +53,9 @@ pub(in crate::search) type SharedIndex = Arc<Mutex<SearchIndex>>;
 
 #[derive(Debug, Default, Clone)]
 pub struct SearchState {
+    pub(crate) rows: ratatui::layout::Rect,
+    pub(crate) panel: ratatui::layout::Rect,
+    pub(crate) terminal_cursor: Option<ratatui::layout::Position>,
     pub visible: bool,
     pub(in crate::search) query: TextInput,
     pub(in crate::search) index: SharedIndex,
@@ -63,6 +66,17 @@ pub struct SearchState {
 }
 
 impl SearchState {
+    pub(crate) fn row_at(&self, p: ratatui::layout::Position) -> Option<usize> {
+        if !self.rows.contains(p) || self.query.is_empty() {
+            return None;
+        }
+        let i = self.list_state.offset() + (p.y - self.rows.y) as usize;
+        (i < self.results.len()).then_some(i)
+    }
+    pub(crate) fn pick(&mut self, i: usize) {
+        self.list_state.select(Some(i));
+    }
+
     pub(in crate::search) fn toggle(&mut self, vault: &Vault) {
         if self.visible {
             return self.hide();

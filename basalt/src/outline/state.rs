@@ -233,6 +233,9 @@ impl OutlineState {
     }
 
     /// Selects the heading drawn at `row` (0 = first visible row).
+    pub(crate) fn row_count(&self) -> usize {
+        self.items.flatten().len()
+    }
     pub fn select_visible_row(&mut self, row: u16) -> bool {
         let index = self.list_state.offset() + usize::from(row);
         let count = self.items.flatten().len();

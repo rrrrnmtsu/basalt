@@ -29,12 +29,15 @@ fn truncate(label: &str, max_width: usize, ellipsis: &str) -> String {
     // Leave room for the ellipsis
     let max_width = max_width.saturating_sub(ellipsis.width());
 
-    let mut truncated = label
-        .char_indices()
-        .take_while(|(i, _)| *i < max_width)
-        .map(|(_, c)| c)
-        .collect::<String>();
-
+    let mut truncated = String::new();
+    let mut used = 0;
+    for c in label.chars() {
+        used += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used > max_width {
+            break;
+        }
+        truncated.push(c);
+    }
     truncated.push_str(ellipsis);
     truncated
 }
@@ -405,6 +408,7 @@ mod tests {
 
     #[test]
     fn truncate_reserves_room_for_the_ellipsis() {
+        assert_eq!(truncate("東京営業日報", 7, "…"), "東京営…");
         assert_eq!(truncate("short", 10, "…"), "short");
         // The unicode ellipsis is one column; the ASCII fallback is three.
         assert_eq!(truncate("a-long-name", 6, "…"), "a-lon…");

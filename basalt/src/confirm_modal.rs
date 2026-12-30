@@ -150,10 +150,19 @@ impl<'a> StatefulWidget for ConfirmModal<'a> {
         .areas(buttons);
         state.confirm_button = confirm_area;
         state.cancel_button = cancel_area;
-        Span::styled(confirm, Style::new().fg(self.theme.background).bg(self.theme.error).bold())
-            .render(confirm_area, buf);
-        Span::styled(cancel, Style::new().fg(self.theme.text).bg(self.theme.code_bg))
-            .render(cancel_area, buf);
+        Span::styled(
+            confirm,
+            Style::new()
+                .fg(self.theme.background)
+                .bg(self.theme.error)
+                .bold(),
+        )
+        .render(confirm_area, buf);
+        Span::styled(
+            cancel,
+            Style::new().fg(self.theme.text).bg(self.theme.code_bg),
+        )
+        .render(cancel_area, buf);
     }
 }
 
@@ -189,7 +198,10 @@ mod tests {
     fn clicking_outside_the_dialog_cancels() {
         let mut state = opened();
         state.area = Rect::new(10, 10, 20, 5);
-        assert_eq!(update(Message::Click(Position::new(0, 0)), &mut state), None);
+        assert_eq!(
+            update(Message::Click(Position::new(0, 0)), &mut state),
+            None
+        );
         assert!(!state.visible);
     }
 

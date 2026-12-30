@@ -74,7 +74,29 @@ pub fn hints<'a>(config: &Config<'_>, context: Context) -> Vec<Hint<'a>> {
     match context {
         Context::Explorer { has_item } => {
             let mut hints = vec![
-                hint(&[explorer], "↵", "開く", Message::Explorer(explorer::Message::Enter)),
+                hint(
+                    &[explorer],
+                    "↵",
+                    "開く",
+                    Message::Explorer(explorer::Message::Enter),
+                ),
+                switcher,
+                search,
+                Hint {
+                    key: "^R".into(),
+                    label: "最近",
+                    message: Message::Desk(crate::app::desk::View::Recent),
+                },
+                Hint {
+                    key: "^J".into(),
+                    label: "未読",
+                    message: Message::Desk(crate::app::desk::View::Unread),
+                },
+                Hint {
+                    key: ":".into(),
+                    label: "操作",
+                    message: Message::OpenPalette,
+                },
                 hint(&[explorer], "n", "新規", Message::NewNotePrompt),
             ];
             if has_item {
@@ -89,7 +111,7 @@ pub fn hints<'a>(config: &Config<'_>, context: Context) -> Vec<Hint<'a>> {
                     hint(&[explorer], "d", "削除", Message::RequestDelete),
                 ]);
             }
-            hints.extend([switcher, search, palette, help]);
+            hints.push(help);
             hints.push(hint(&[global], "q", "終了", Message::Quit));
             hints
         }
@@ -104,25 +126,46 @@ pub fn hints<'a>(config: &Config<'_>, context: Context) -> Vec<Hint<'a>> {
                 ));
             }
             hints.extend([
+                switcher,
+                search,
+                hint(&[read, global], "⌫", "戻る", Message::HistoryBack),
+                hint(
+                    &[read, editor],
+                    "Esc",
+                    "一覧",
+                    Message::FocusPane(ActivePane::Explorer),
+                ),
                 hint(
                     &[read, editor],
                     "↵",
                     "リンク",
                     Message::NoteEditor(note_editor::Message::FollowLink),
                 ),
-                hint(&[read, global], "⌫", "前へ戻る", Message::HistoryBack),
+                Hint {
+                    key: "^G".into(),
+                    label: "お気に入り",
+                    message: Message::Star,
+                },
                 hint(&[read, global], "b", "被リンク", Message::OpenBacklinks),
                 hint(&[global], "^W", "タブを閉じる", Message::CloseTab),
-                hint(&[read, editor], "Esc", "一覧へ", Message::FocusPane(ActivePane::Explorer)),
-                switcher,
                 palette,
                 help,
             ]);
             hints
         }
         Context::Edit => vec![
-            hint(&[editor], "^S", "保存", Message::NoteEditor(note_editor::Message::Save)),
-            hint(&[], "Esc", "閲覧へ", Message::NoteEditor(note_editor::Message::Exit)),
+            hint(
+                &[editor],
+                "^S",
+                "保存",
+                Message::NoteEditor(note_editor::Message::Save),
+            ),
+            hint(
+                &[],
+                "Esc",
+                "閲覧へ",
+                Message::NoteEditor(note_editor::Message::Exit),
+            ),
             Hint {
                 key: "^Z/^Y".into(),
                 label: "元に戻す/やり直し",
@@ -157,7 +200,12 @@ pub fn hints<'a>(config: &Config<'_>, context: Context) -> Vec<Hint<'a>> {
                 "開閉",
                 Message::Outline(outline::Message::Expand),
             ),
-            hint(&[&config.outline], "Esc", "本文へ", Message::FocusPane(ActivePane::NoteEditor)),
+            hint(
+                &[&config.outline],
+                "Esc",
+                "本文へ",
+                Message::FocusPane(ActivePane::NoteEditor),
+            ),
             palette,
             help,
         ],
@@ -245,20 +293,25 @@ fn entry<'a>(
 /// works when chosen.
 pub fn palette<'a>(config: &Config<'_>, context: PaletteContext<'_>) -> Vec<PickerItem<'a>> {
     let mut items = vec![
-        entry(config, "ノートを開く", "名前であいまい検索", Message::OpenSwitcher),
+        entry(
+            config,
+            "ノートを開く",
+            "名前であいまい検索",
+            Message::OpenSwitcher,
+        ),
         entry(
             config,
             "全文検索",
             "vault 全体の本文",
             Message::Search(crate::search::Message::Toggle),
         ),
-        entry(config, "新規ノート", "名前を付けて作成", Message::NewNotePrompt),
         entry(
             config,
-            "新規フォルダ",
-            "",
-            Message::CreateUntitledFolder,
+            "新規ノート",
+            "名前を付けて作成",
+            Message::NewNotePrompt,
         ),
+        entry(config, "新規フォルダ", "", Message::CreateUntitledFolder),
     ];
     if context.explorer_item.is_some() {
         items.extend([
@@ -268,16 +321,32 @@ pub fn palette<'a>(config: &Config<'_>, context: PaletteContext<'_>) -> Vec<Pick
                 "選択中の項目",
                 Message::Explorer(explorer::Message::ToggleInputRename),
             ),
-            entry(config, "別のフォルダへ移動", "選択中の項目", Message::OpenMovePicker),
-            entry(config, "削除（.trash へ）", "選択中の項目", Message::RequestDelete),
+            entry(
+                config,
+                "別のフォルダへ移動",
+                "選択中の項目",
+                Message::OpenMovePicker,
+            ),
+            entry(
+                config,
+                "削除（.trash へ）",
+                "選択中の項目",
+                Message::RequestDelete,
+            ),
         ]);
     }
     if context.has_note {
         if config.experimental_editor {
             let (label, message) = if context.editing {
-                ("閲覧に戻る", Message::NoteEditor(note_editor::Message::Exit))
+                (
+                    "閲覧に戻る",
+                    Message::NoteEditor(note_editor::Message::Exit),
+                )
             } else {
-                ("このノートを編集", Message::NoteEditor(note_editor::Message::EditView))
+                (
+                    "このノートを編集",
+                    Message::NoteEditor(note_editor::Message::EditView),
+                )
             };
             items.push(entry(config, label, "", message));
             items.push(entry(
@@ -288,14 +357,24 @@ pub fn palette<'a>(config: &Config<'_>, context: PaletteContext<'_>) -> Vec<Pick
             ));
         }
         items.extend([
-            entry(config, "被リンクを表示", "このノートへのリンク", Message::OpenBacklinks),
+            entry(
+                config,
+                "被リンクを表示",
+                "このノートへのリンク",
+                Message::OpenBacklinks,
+            ),
             entry(config, "ノートのパスをコピー", "", Message::CopyNotePath),
             entry(config, "前のノートへ戻る", "", Message::HistoryBack),
             entry(config, "次のノートへ進む", "", Message::HistoryForward),
             entry(config, "次のタブ", "", Message::TabNext),
             entry(config, "前のタブ", "", Message::TabPrevious),
             entry(config, "タブを閉じる", "", Message::CloseTab),
-            entry(config, "他のタブをすべて閉じる", "", Message::CloseOtherTabs),
+            entry(
+                config,
+                "他のタブをすべて閉じる",
+                "",
+                Message::CloseOtherTabs,
+            ),
         ]);
     }
     items.extend([
@@ -364,7 +443,12 @@ pub fn palette<'a>(config: &Config<'_>, context: PaletteContext<'_>) -> Vec<Pick
 pub fn explorer_menu<'a>(config: &Config<'_>, item: &Item) -> Vec<PickerItem<'a>> {
     let mut items = match item {
         Item::File { .. } => vec![
-            entry(config, "開く", "", Message::Explorer(explorer::Message::Enter)),
+            entry(
+                config,
+                "開く",
+                "",
+                Message::Explorer(explorer::Message::Enter),
+            ),
             entry(
                 config,
                 "新しいタブで開く",
@@ -380,7 +464,12 @@ pub fn explorer_menu<'a>(config: &Config<'_>, item: &Item) -> Vec<PickerItem<'a>
                 Message::Explorer(explorer::Message::Select),
             ),
             entry(config, "ここに新規ノート", "", Message::NewNotePrompt),
-            entry(config, "ここに新規フォルダ", "", Message::CreateUntitledFolder),
+            entry(
+                config,
+                "ここに新規フォルダ",
+                "",
+                Message::CreateUntitledFolder,
+            ),
         ],
     };
     items.extend([
@@ -391,7 +480,12 @@ pub fn explorer_menu<'a>(config: &Config<'_>, item: &Item) -> Vec<PickerItem<'a>
             Message::Explorer(explorer::Message::ToggleInputRename),
         ),
         entry(config, "移動", "", Message::OpenMovePicker),
-        entry(config, "パスをコピー", "", Message::CopyToClipboard(item.path().display().to_string())),
+        entry(
+            config,
+            "パスをコピー",
+            "",
+            Message::CopyToClipboard(item.path().display().to_string()),
+        ),
         entry(config, "削除（.trash へ）", "", Message::RequestDelete),
     ]);
     items
@@ -406,7 +500,12 @@ pub fn editor_menu<'a>(
 ) -> Vec<PickerItem<'a>> {
     let mut items = vec![];
     if let Some(link) = link {
-        items.push(entry(config, "リンクを開く", "", Message::FollowLink(link.clone())));
+        items.push(entry(
+            config,
+            "リンクを開く",
+            "",
+            Message::FollowLink(link.clone()),
+        ));
         items.push(entry(
             config,
             "リンクを新しいタブで開く",
@@ -419,17 +518,42 @@ pub fn editor_menu<'a>(
     }
     if editing {
         items.extend([
-            entry(config, "切り取り", "^X", Message::NoteEditor(note_editor::Message::Cut)),
+            entry(
+                config,
+                "切り取り",
+                "^X",
+                Message::NoteEditor(note_editor::Message::Cut),
+            ),
             entry(
                 config,
                 "貼り付け",
                 "^V",
                 Message::NoteEditor(note_editor::Message::PasteClipboard),
             ),
-            entry(config, "すべて選択", "^L", Message::NoteEditor(note_editor::Message::SelectAll)),
-            entry(config, "元に戻す", "^Z", Message::NoteEditor(note_editor::Message::Undo)),
-            entry(config, "保存", "^S", Message::NoteEditor(note_editor::Message::Save)),
-            entry(config, "閲覧に戻る", "Esc", Message::NoteEditor(note_editor::Message::Exit)),
+            entry(
+                config,
+                "すべて選択",
+                "^L",
+                Message::NoteEditor(note_editor::Message::SelectAll),
+            ),
+            entry(
+                config,
+                "元に戻す",
+                "^Z",
+                Message::NoteEditor(note_editor::Message::Undo),
+            ),
+            entry(
+                config,
+                "保存",
+                "^S",
+                Message::NoteEditor(note_editor::Message::Save),
+            ),
+            entry(
+                config,
+                "閲覧に戻る",
+                "Esc",
+                Message::NoteEditor(note_editor::Message::Exit),
+            ),
         ]);
     } else if config.experimental_editor {
         items.push(entry(
@@ -499,11 +623,15 @@ mod tests {
     #[test]
     fn move_targets_offer_the_vault_root_for_nested_notes() {
         let root = Path::new("/v");
-        let labels: Vec<String> =
-            move_targets(root, "v", vec![PathBuf::from("/v/a")], Path::new("/v/a/n.md"))
-                .into_iter()
-                .map(|item| item.label)
-                .collect();
+        let labels: Vec<String> = move_targets(
+            root,
+            "v",
+            vec![PathBuf::from("/v/a")],
+            Path::new("/v/a/n.md"),
+        )
+        .into_iter()
+        .map(|item| item.label)
+        .collect();
         assert_eq!(labels, ["v（ルート）"]);
     }
 }

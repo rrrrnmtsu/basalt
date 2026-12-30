@@ -32,6 +32,26 @@ impl TextInput {
         &self.value
     }
 
+    /// Keep the insertion point visible without splitting a double-width cell.
+    pub(crate) fn window(&self, width: usize) -> (&str, usize) {
+        use unicode_width::UnicodeWidthChar;
+        let end = self
+            .value
+            .char_indices()
+            .nth(self.cursor)
+            .map_or(self.value.len(), |(i, _)| i);
+        let mut start = end;
+        let mut used = 0;
+        for (i, c) in self.value[..end].char_indices().rev() {
+            let w = c.width().unwrap_or(0);
+            if used + w >= width {
+                break;
+            }
+            start = i;
+            used += w;
+        }
+        (&self.value[start..], used)
+    }
     pub fn cursor(&self) -> usize {
         self.cursor
     }
@@ -151,26 +171,46 @@ pub struct InputModalState {
     input_original: String,
     cursor_row: usize,
     input_mode: InputMode,
-    scroll: usize,
+
     visible: bool,
     label: String,
     offset_x: usize,
     callback: Option<Callback>,
+    pub(crate) panel: Rect,
     pub(crate) terminal_cursor: Option<Position>,
 }
 
 impl InputModalState {
+    pub(crate) fn place(&mut self, p: Position) {
+        let a = self.panel;
+        if !a.contains(p) || p.y != a.y + 1 || p.x < a.x + 2 || p.x + 2 >= a.right() {
+            return;
+        }
+        let (display, _) = self.text.window(a.width.saturating_sub(4) as usize);
+        let mut at = self.text.value().chars().count() - display.chars().count();
+        let mut width = 0;
+        for c in display.chars() {
+            width += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            if width > usize::from(p.x - a.x - 2) {
+                break;
+            }
+            at += 1;
+        }
+        self.text.cursor = at;
+    }
+
     pub fn new(value: &str, row: usize, visible: bool) -> Self {
         Self {
             text: TextInput::new(value),
             input_original: value.to_string(),
             cursor_row: row,
             input_mode: InputMode::Editing,
-            scroll: 0,
+
             offset_x: 0,
             visible,
             label: String::from("Input"),
             callback: None,
+            panel: Rect::default(),
             terminal_cursor: None,
         }
     }
@@ -178,7 +218,7 @@ impl InputModalState {
     pub fn set_input(&mut self, value: &str) {
         self.text.set_value(value);
         self.input_original = value.to_string();
-        self.scroll = 0;
+
         self.input_mode = InputMode::Editing;
     }
 
@@ -452,7 +492,7 @@ impl StatefulWidget for Input {
         // let area = area.offset(self.offset);
         let y = if area.bottom() <= (row + height) as u16 {
             // We add 1 to go past the original line so it is still visible.
-            (row - (height + 1)) as i32
+            row.saturating_sub(height + 1) as i32
         } else {
             row as i32
         };
@@ -468,38 +508,12 @@ impl StatefulWidget for Input {
         let [area] = vertical.areas::<1>(area);
         let [area] = horizontal.areas::<1>(area);
 
+        state.panel = area;
         Clear.render(area, buf);
 
         let row = area.top();
-        let cursor = state.text.cursor();
-        let col = cursor as u16 + area.left();
-
-        // The block borders and horizontal padding take two columns on each
-        // side, so the text fits in `area.width - 4` columns.
-        let text_width = area.width.saturating_sub(4) as usize;
-
-        if cursor >= state.scroll + text_width {
-            state.scroll = cursor + 1 - text_width;
-        } else if cursor < state.scroll {
-            state.scroll = cursor;
-        }
-
-        // A deletion or a shrunk area can leave the scroll offset past the text,
-        // leaving empty space at the right. Pull the window left so the text
-        // stays filled, and never past the last character.
-        let value_len = state.text.value().chars().count();
-        state.scroll = state
-            .scroll
-            .min((value_len + 1).saturating_sub(text_width))
-            .min(value_len);
-
-        let start = state
-            .text
-            .value()
-            .char_indices()
-            .nth(state.scroll)
-            .map_or(state.text.value().len(), |(byte, _)| byte);
-        let input = &state.text.value()[start..];
+        let (input, offset) = state.text.window(area.width.saturating_sub(4) as usize);
+        let col = area.left() + offset as u16;
 
         let mode_color = match state.input_mode {
             InputMode::Editing => self.theme.success,
@@ -511,8 +525,8 @@ impl StatefulWidget for Input {
             InputMode::Normal => "i 入力",
         }
         .fg(mode_color)
-            .bold()
-            .italic();
+        .bold()
+        .italic();
 
         let edited_marker = if state.modified() {
             "*".bold().italic()
@@ -537,8 +551,7 @@ impl StatefulWidget for Input {
             )
             .render(area, buf);
 
-        let cursor = Rect::new(col.saturating_sub(state.scroll as u16), row, 1, 1)
-            .offset(Offset { x: 2, y: 1 });
+        let cursor = Rect::new(col, row, 1, 1).offset(Offset { x: 2, y: 1 });
         state.terminal_cursor = Some(Position::new(cursor.x, cursor.y));
     }
 }
@@ -549,6 +562,13 @@ mod tests {
     use insta::assert_snapshot;
     use ratatui::{backend::TestBackend, Terminal};
 
+    #[test]
+    fn japanese_input_scrolls_by_display_columns() {
+        let mut text = TextInput::new("東京売上a");
+        assert_eq!(text.window(6), ("売上a", 5));
+        text.cursor_left(1);
+        assert_eq!(text.window(5), ("売上a", 4));
+    }
     #[test]
     fn test_input_states() {
         type TestCase = (&'static str, Box<dyn Fn() -> InputModalState>);

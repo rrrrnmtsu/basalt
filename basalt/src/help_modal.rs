@@ -97,7 +97,7 @@ impl HelpModalState {
     }
 }
 
-fn modal_area(area: Rect) -> Rect {
+pub(crate) fn modal_area(area: Rect) -> Rect {
     let vertical = Layout::vertical([Constraint::Percentage(50)]).flex(Flex::Center);
     let horizontal = Layout::horizontal([Constraint::Length(83)]).flex(Flex::Center);
     let [area] = vertical.areas(area);

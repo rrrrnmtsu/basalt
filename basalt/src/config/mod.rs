@@ -935,6 +935,9 @@ mod key_display_tests {
         let config: Config = toml::from_str::<TomlConfig>(BASE_CONFIGURATION_STR)
             .unwrap()
             .into();
-        assert_eq!(config.global.key_for(&Message::TabNext).as_deref(), Some("L"));
+        assert_eq!(
+            config.global.key_for(&Message::TabNext).as_deref(),
+            Some("L")
+        );
     }
 }

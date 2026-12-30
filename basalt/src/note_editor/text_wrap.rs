@@ -24,7 +24,10 @@ pub fn wrap_preserve_trailing(text: &str, first_width: usize, rest_width: usize)
 
         // Overlong ASCII words (URLs, paths) stay whole so they remain
         // copyable; only wide-character runs are broken below.
-        let breakable = word.word.chars().any(|character| character.width() == Some(2));
+        let breakable = word
+            .word
+            .chars()
+            .any(|character| character.width() == Some(2));
         if !breakable || cur_width + word_width <= max_width(&lines) || max_width(&lines) == 0 {
             cur.push_str(word.word);
             cur.push_str(word.whitespace);

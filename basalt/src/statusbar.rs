@@ -98,11 +98,8 @@ impl<'a> StatefulWidget for StatusBar<'a> {
 
         let counts = format!("{}字 · {}語 ", state.char_count, state.word_count);
         let counts_width = (counts.width() as u16).min(STATUSBAR_RIGHT_WIDTH);
-        let [left, right] = Layout::horizontal([
-            Constraint::Fill(1),
-            Constraint::Length(counts_width),
-        ])
-        .areas(area);
+        let [left, right] =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(counts_width)]).areas(area);
 
         let mode = state.mode;
         let mode_color = mode.color(self.theme);

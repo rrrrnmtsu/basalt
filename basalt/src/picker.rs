@@ -23,6 +23,7 @@ pub struct PickerItem<'a> {
     pub label: String,
     pub detail: String,
     pub key: String,
+    body: std::sync::Arc<str>,
     pub message: AppMessage<'a>,
 }
 
@@ -32,6 +33,7 @@ impl<'a> PickerItem<'a> {
             label: label.into(),
             detail: String::new(),
             key: String::new(),
+            body: Default::default(),
             message,
         }
     }
@@ -57,7 +59,10 @@ pub enum Placement {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PickerState<'a> {
+    pub(crate) cursor: Option<Position>,
     pub visible: bool,
+    pub(crate) preview: bool,
+    pub(crate) busy: bool,
     title: String,
     filterable: bool,
     placement: Placement,
@@ -70,6 +75,9 @@ pub struct PickerState<'a> {
     offset: usize,
     pub(crate) area: Rect,
     pub(crate) list_area: Rect,
+    pub(crate) preview_area: Rect,
+    preview_scroll: usize,
+    preview_limit: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,10 +89,19 @@ pub enum Message {
     Accept,
     Close,
     Char(char),
+    Paste(String),
+    Left,
+    Right,
+    Home,
+    End,
+    Delete,
     Backspace,
     ClearQuery,
     /// Pointer on a list row (0-based within the visible rows); `accept` runs it.
-    Pick { row: u16, accept: bool },
+    Pick {
+        row: u16,
+        accept: bool,
+    },
     Scroll(i32),
 }
 
@@ -114,6 +131,25 @@ impl<'a> PickerState<'a> {
         *self = Self::default();
     }
 
+    pub(crate) fn scroll_preview(&mut self, delta: i32) {
+        let max = self.preview_limit;
+        self.preview_scroll = self
+            .preview_scroll
+            .saturating_add_signed(delta as isize)
+            .min(max);
+    }
+    pub(crate) fn hit(&self, p: Position) -> Option<usize> {
+        if !self.list_area.contains(p) {
+            return None;
+        }
+        let i = self.offset + (p.y - self.list_area.y) as usize;
+        (i < self.filtered.len()).then_some(i)
+    }
+    pub(crate) fn action_at(&self, i: usize) -> Option<AppMessage<'a>> {
+        self.filtered
+            .get(i)
+            .map(|(idx, _)| self.items[*idx].message.clone())
+    }
     pub fn is_filterable(&self) -> bool {
         self.filterable
     }
@@ -132,6 +168,22 @@ impl<'a> PickerState<'a> {
             .map(|(index, _)| &self.items[*index])
     }
 
+    pub(crate) fn body(&mut self, i: usize, text: String) {
+        if let Some(item) = self.items.get_mut(i) {
+            item.body = text.into();
+        }
+    }
+    pub(crate) fn refresh_body(&mut self) {
+        if self.query.value().trim().is_empty() {
+            return;
+        }
+        let old = self.filtered.get(self.selected).map(|x| x.0);
+        self.refilter();
+        if let Some(i) = old.and_then(|i| self.filtered.iter().position(|x| x.0 == i)) {
+            self.selected = i;
+            self.keep_selection_visible()
+        }
+    }
     fn refilter(&mut self) {
         let query = self.query.value().trim();
         self.filtered = if query.is_empty() {
@@ -156,6 +208,25 @@ impl<'a> PickerState<'a> {
                 })
                 .collect()
         };
+        if self.preview && !query.is_empty() {
+            let mut hits = vec![false; self.items.len()];
+            for (i, _) in &self.filtered {
+                hits[*i] = true;
+            }
+            let q = query.to_ascii_lowercase();
+            self.filtered
+                .sort_by_key(|(i, _)| (!self.items[*i].label.to_lowercase().contains(&q), *i));
+            for (i, item) in self.items.iter().enumerate() {
+                if !hits[i]
+                    && (item.body.contains(query)
+                        || (query.bytes().any(|b| b.is_ascii_alphabetic())
+                            && item.body.to_ascii_lowercase().contains(&q)))
+                {
+                    self.filtered.push((i, vec![]))
+                }
+            }
+        }
+        self.preview_scroll = 0;
         self.selected = 0;
         self.offset = 0;
     }
@@ -170,6 +241,7 @@ impl<'a> PickerState<'a> {
             return;
         }
         let next = (self.selected as isize + delta).clamp(0, len as isize - 1);
+        self.preview_scroll = 0;
         self.selected = next as usize;
     }
 
@@ -199,6 +271,20 @@ pub fn update<'a>(message: Message, state: &mut PickerState<'a>) -> Option<AppMe
             return None;
         }
         Message::Close => state.close(),
+        Message::Paste(text) if state.filterable => {
+            for c in text.chars().filter(|c| !c.is_control()) {
+                state.query.insert_char(c)
+            }
+            state.refilter();
+        }
+        Message::Left => state.query.cursor_left(1),
+        Message::Right => state.query.cursor_right(1),
+        Message::Home => state.query.cursor_line_start(),
+        Message::End => state.query.cursor_line_end(),
+        Message::Delete => {
+            state.query.delete_char_forward();
+            state.refilter();
+        }
         Message::Char(character) if state.filterable => {
             state.query.insert_char(character);
             state.refilter();
@@ -216,6 +302,7 @@ pub fn update<'a>(message: Message, state: &mut PickerState<'a>) -> Option<AppMe
             if index >= state.filtered.len() {
                 return None;
             }
+            state.preview_scroll = 0;
             state.selected = index;
             if accept {
                 return update(Message::Accept, state);
@@ -235,6 +322,11 @@ pub fn update<'a>(message: Message, state: &mut PickerState<'a>) -> Option<AppMe
 pub fn handle_key_event(key: KeyEvent, filterable: bool) -> Option<Message> {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
+        KeyCode::Left if filterable => Some(Message::Left),
+        KeyCode::Right if filterable => Some(Message::Right),
+        KeyCode::Home if filterable => Some(Message::Home),
+        KeyCode::End if filterable => Some(Message::End),
+        KeyCode::Delete if filterable => Some(Message::Delete),
         KeyCode::Esc => Some(Message::Close),
         KeyCode::Enter => Some(Message::Accept),
         KeyCode::Up => Some(Message::Up),
@@ -273,12 +365,22 @@ impl PickerModal<'_> {
     }
 
     fn area(&self, screen: Rect, state: &PickerState) -> Rect {
-        let rows = state.filtered.len().max(1) as u16;
+        let rows = if state.preview {
+            22
+        } else {
+            state.filtered.len().clamp(1, 500) as u16
+        };
         let chrome = if state.filterable { 4 } else { 2 };
         match &state.placement {
             Placement::Center => {
-                let width = screen.width.saturating_sub(4).min(84);
-                let height = (rows + chrome).min(screen.height.saturating_sub(4) * 7 / 10).max(chrome + 1);
+                let width =
+                    screen
+                        .width
+                        .saturating_sub(4)
+                        .min(if state.preview { 132 } else { 84 });
+                let height = (rows + chrome)
+                    .min(screen.height.saturating_sub(4) * 7 / 10)
+                    .max(chrome + 1);
                 let [area] = Layout::vertical([Constraint::Length(height)])
                     .flex(Flex::Center)
                     .areas(screen);
@@ -287,7 +389,11 @@ impl PickerModal<'_> {
                     .areas(area);
                 // Sit in the upper part of the screen like a spotlight box, so
                 // the list grows downwards as the query loosens.
-                Rect { y: screen.y + screen.height / 6, ..area }.intersection(screen)
+                Rect {
+                    y: screen.y + screen.height / 6,
+                    ..area
+                }
+                .intersection(screen)
             }
             Placement::At(position) => {
                 let widest = state
@@ -296,7 +402,7 @@ impl PickerModal<'_> {
                     .map(|item| item.label.width() + item.key.width() + 6)
                     .max()
                     .unwrap_or(10) as u16;
-                let width = widest.clamp(16, screen.width);
+                let width = widest.max(16).min(screen.width);
                 let height = (rows + chrome).min(screen.height);
                 let x = position.x.min(screen.right().saturating_sub(width));
                 let y = if position.y + height > screen.bottom() {
@@ -310,7 +416,12 @@ impl PickerModal<'_> {
     }
 }
 
-fn highlighted<'a>(text: &'a str, ranges: &[Range<usize>], base: Style, hit: Style) -> Vec<Span<'a>> {
+fn highlighted<'a>(
+    text: &'a str,
+    ranges: &[Range<usize>],
+    base: Style,
+    hit: Style,
+) -> Vec<Span<'a>> {
     let mut spans = Vec::new();
     let mut last = 0;
     for range in ranges {
@@ -350,7 +461,17 @@ impl<'a> StatefulWidget for PickerModal<'a> {
         if !state.title.is_empty() {
             block = block.title(Line::from(format!(" {} ", state.title)).bold());
         }
-        let count = format!(" {}/{} ", state.filtered.len(), state.items.len());
+        let count = format!(
+            " {}{}/{} ",
+            if state.busy { "本文読込中  " } else { "" },
+            state.filtered.len(),
+            state.items.len()
+        );
+        if state.preview && area.width >= 58 {
+            block = block.title_bottom(
+                Line::from(" ↑↓ 選択   Enter 開く   ^N 別タブ ").fg(self.theme.muted),
+            );
+        }
         if state.filterable {
             block = block.title_bottom(Line::from(count).right_aligned().fg(self.theme.muted));
         }
@@ -366,19 +487,25 @@ impl<'a> StatefulWidget for PickerModal<'a> {
             .areas(inner);
             let prompt = "› ";
             let query = state.query.value();
+            let (display, columns) = state.query.window(input.width.saturating_sub(2) as usize);
             Line::from(vec![
                 Span::styled(prompt, Style::new().fg(self.theme.accent)),
-                Span::styled(query, Style::new().fg(self.theme.text)),
+                Span::styled(display, Style::new().fg(self.theme.text)),
             ])
             .render(input, buf);
             if query.is_empty() {
-                Span::styled("入力して絞り込み", Style::new().fg(self.theme.muted))
-                    .render(Rect { x: input.x + 2, ..input }, buf);
+                Span::styled("入力して絞り込み", Style::new().fg(self.theme.muted)).render(
+                    Rect {
+                        x: input.x + 2,
+                        ..input
+                    },
+                    buf,
+                );
             }
             // Columns, not chars: a Japanese query would otherwise put the
             // cursor half way through the text.
-            let before: String = query.chars().take(state.query.cursor()).collect();
-            let cursor_x = input.x + 2 + before.width() as u16;
+            let cursor_x = input.x + 2 + columns as u16;
+            state.cursor = (cursor_x < input.right()).then_some(Position::new(cursor_x, input.y));
             if cursor_x < input.right() {
                 buf.set_style(Rect::new(cursor_x, input.y, 1, 1), Style::new().reversed());
             }
@@ -389,6 +516,116 @@ impl<'a> StatefulWidget for PickerModal<'a> {
             list
         } else {
             inner
+        };
+        state.preview_area = Rect::default();
+        let list_area = if state.preview && list_area.height >= 6 && list_area.width >= 34 {
+            let (list, preview, border) = if list_area.width >= 84 {
+                let [l, p] = Layout::horizontal([Constraint::Percentage(45), Constraint::Fill(1)])
+                    .areas(list_area);
+                (l, p, Borders::LEFT)
+            } else {
+                let [l, p] = Layout::vertical([Constraint::Percentage(54), Constraint::Fill(1)])
+                    .areas(list_area);
+                (l, p, Borders::TOP)
+            };
+            state.preview_area = preview;
+            let mut preview_limit = 0;
+            if let Some(item) = state.selected_item() {
+                use ratatui::widgets::{Paragraph, Wrap};
+                let frame = Block::new()
+                    .borders(border)
+                    .border_style(Style::new().fg(self.theme.border));
+                let inner = frame.inner(preview);
+                frame.render(preview, buf);
+                let q = state.query().trim();
+                let needle = q.to_ascii_lowercase();
+                let found = if q.is_empty() {
+                    None
+                } else {
+                    item.body
+                        .lines()
+                        .position(|l| l.to_ascii_lowercase().contains(&needle))
+                };
+                let mut lines = vec![Line::from(format!(" {}", item.label))
+                    .fg(self.theme.accent)
+                    .bold()];
+                if !item.detail.is_empty() {
+                    lines.push(Line::from(format!(" {}", item.detail)).fg(self.theme.muted));
+                }
+                let first = found.unwrap_or_else(|| {
+                    if item.body.starts_with("---\n") || item.body.starts_with("---\r\n") {
+                        item.body
+                            .lines()
+                            .take(60)
+                            .enumerate()
+                            .skip(1)
+                            .find(|(_, l)| l.trim() == "---")
+                            .map_or(0, |(i, _)| i + 1)
+                    } else {
+                        0
+                    }
+                });
+                let height = usize::from(inner.height).saturating_sub(lines.len()).max(1);
+                let width = usize::from(inner.width.saturating_sub(1)).max(2);
+                let mut rows = Vec::new();
+                let needed = state.preview_scroll + height + 12;
+                for (i, l) in item
+                    .body
+                    .lines()
+                    .enumerate()
+                    .skip(first)
+                    .filter(|(_, l)| !l.trim().is_empty())
+                {
+                    let begin = if Some(i) == found {
+                        let at = l.to_ascii_lowercase().find(&needle).unwrap_or(0);
+                        l[..at]
+                            .char_indices()
+                            .rev()
+                            .nth(15)
+                            .map_or(0, |(idx, _)| idx)
+                    } else {
+                        0
+                    };
+                    for part in textwrap::wrap(l[begin..].trim(), width) {
+                        let row = Line::from(format!(" {part}"));
+                        rows.push(if Some(i) == found {
+                            row.fg(self.theme.accent)
+                        } else {
+                            row.fg(self.theme.text)
+                        });
+                        if rows.len() >= needed {
+                            break;
+                        }
+                    }
+                    if rows.len() >= needed {
+                        break;
+                    }
+                }
+                preview_limit = rows.len().saturating_sub(height);
+                lines.extend(
+                    rows.into_iter()
+                        .skip(state.preview_scroll.min(preview_limit))
+                        .take(height),
+                );
+                if item.body.is_empty() {
+                    lines.push(
+                        Line::from(if state.busy {
+                            " 読み込み中…"
+                        } else {
+                            " 本文プレビューなし"
+                        })
+                        .fg(self.theme.muted),
+                    );
+                }
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .render(inner, buf);
+            }
+            state.preview_limit = preview_limit;
+            state.preview_scroll = state.preview_scroll.min(preview_limit);
+            list
+        } else {
+            list_area
         };
         state.list_area = list_area;
         state.keep_selection_visible();
@@ -418,8 +655,7 @@ impl<'a> StatefulWidget for PickerModal<'a> {
             let hit = Style::new().fg(self.theme.accent).bold();
 
             let key_width = item.key.width() as u16;
-            let mut spans = vec![Span::raw(if selected { "▌" } else { " " })
-                .fg(self.theme.accent)];
+            let mut spans = vec![Span::raw(if selected { "▌" } else { " " }).fg(self.theme.accent)];
             spans.extend(highlighted(&item.label, ranges, base, hit));
             if !item.detail.is_empty() {
                 spans.push(Span::styled(
@@ -442,11 +678,14 @@ impl<'a> StatefulWidget for PickerModal<'a> {
             }
             if selected {
                 let highlight = Style::new().bg(self.theme.code_bg);
-                buf.set_style(line_area, if self.theme.background == ratatui::style::Color::Reset {
-                    Style::new().reversed()
-                } else {
-                    highlight
-                });
+                buf.set_style(
+                    line_area,
+                    if self.theme.background == ratatui::style::Color::Reset {
+                        Style::new().reversed()
+                    } else {
+                        highlight
+                    },
+                );
             }
         }
     }
@@ -480,7 +719,10 @@ mod tests {
     #[test]
     fn empty_query_lists_every_item_in_original_order() {
         let state = open(true);
-        let labels: Vec<_> = state.visible_items().map(|item| item.label.as_str()).collect();
+        let labels: Vec<_> = state
+            .visible_items()
+            .map(|item| item.label.as_str())
+            .collect();
         assert_eq!(labels, ["会議メモ", "買い物リスト", "Daily note"]);
     }
 
@@ -488,7 +730,10 @@ mod tests {
     fn typing_filters_by_label_including_japanese() {
         let mut state = open(true);
         update(Message::Char('買'), &mut state);
-        let labels: Vec<_> = state.visible_items().map(|item| item.label.as_str()).collect();
+        let labels: Vec<_> = state
+            .visible_items()
+            .map(|item| item.label.as_str())
+            .collect();
         assert_eq!(labels, ["買い物リスト"]);
     }
 
@@ -505,7 +750,10 @@ mod tests {
     fn accept_returns_the_selected_items_message_and_closes() {
         let mut state = open(true);
         update(Message::Down, &mut state);
-        assert_eq!(update(Message::Accept, &mut state), Some(AppMessage::TabPrevious));
+        assert_eq!(
+            update(Message::Accept, &mut state),
+            Some(AppMessage::TabPrevious)
+        );
         assert!(!state.visible);
     }
 
@@ -513,7 +761,16 @@ mod tests {
     fn pick_beyond_the_list_does_nothing() {
         let mut state = open(false);
         state.list_area = Rect::new(0, 0, 40, 10);
-        assert_eq!(update(Message::Pick { row: 7, accept: true }, &mut state), None);
+        assert_eq!(
+            update(
+                Message::Pick {
+                    row: 7,
+                    accept: true
+                },
+                &mut state
+            ),
+            None
+        );
         assert!(state.visible);
     }
 
@@ -522,7 +779,13 @@ mod tests {
         let mut state = open(false);
         state.list_area = Rect::new(0, 0, 40, 10);
         assert_eq!(
-            update(Message::Pick { row: 1, accept: true }, &mut state),
+            update(
+                Message::Pick {
+                    row: 1,
+                    accept: true
+                },
+                &mut state
+            ),
             Some(AppMessage::TabPrevious)
         );
     }

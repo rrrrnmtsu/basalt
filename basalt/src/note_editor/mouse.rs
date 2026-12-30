@@ -181,13 +181,9 @@ impl NoteEditorState<'_> {
         true
     }
 
-    /// Extends a selection from the click anchor to the dragged-to cell (edit
-    /// view only). Dragging above or below the text area moves one row past
+    /// Extends a selection from the click anchor to the dragged-to cell. Dragging above or below the text area moves one row past
     /// the edge, scrolling the view.
     pub fn drag_to(&mut self, col: u16, row: u16) -> bool {
-        if !self.is_editing() {
-            return false;
-        }
         let Some(target) = self.offset_at_clamped(col, row) else {
             return false;
         };
@@ -210,23 +206,15 @@ impl NoteEditorState<'_> {
         }
     }
 
-    /// Selects the word under the cell (double click, edit view only).
+    /// Selection is read-only until an explicit editing command.
     pub fn select_word_at(&mut self, col: u16, row: u16) -> bool {
-        let range = match (self.is_editing(), self.offset_at(col, row)) {
-            (true, Some(offset)) => word_range(&self.live_content(), offset),
-            _ => None,
-        };
-        range.is_some_and(|range| self.select_range(range))
+        self.offset_at(col, row)
+            .and_then(|offset| word_range(&self.live_content(), offset))
+            .is_some_and(|range| self.select_range(range))
     }
-
-    /// Selects the source line under the cell, newline included (triple
-    /// click, edit view only).
     pub fn select_line_at(&mut self, col: u16, row: u16) -> bool {
-        let range = match (self.is_editing(), self.offset_at(col, row)) {
-            (true, Some(offset)) => Some(line_range(&self.live_content(), offset)),
-            _ => None,
-        };
-        range.is_some_and(|range| self.select_range(range))
+        self.offset_at(col, row)
+            .is_some_and(|offset| self.select_range(line_range(&self.live_content(), offset)))
     }
 
     fn select_range(&mut self, range: Range<usize>) -> bool {
@@ -440,14 +428,19 @@ mod tests {
     }
 
     #[test]
-    fn drag_does_nothing_in_read_view() {
+    fn drag_selects_without_editing_in_read_view() {
         let mut state = state("hello world\n", View::Read);
         let buffer = render(&mut state, 30, 8);
         let (x, y) = cell_of(&buffer, "hello");
 
         state.click(x, y);
-        assert!(!state.drag_to(x + 4, y));
-        assert!(!state.is_selecting());
+        assert!(state.drag_to(x + 4, y));
+        assert_eq!(state.selected_text().as_deref(), Some("hell"));
+        assert!(!state.is_editing());
+        assert!(state.select_word_at(x + 1, y));
+        assert_eq!(state.selected_text().as_deref(), Some("hello"));
+        assert!(state.select_line_at(x + 1, y));
+        assert_eq!(state.selected_text().as_deref(), Some("hello world\n"));
     }
 
     #[test]
