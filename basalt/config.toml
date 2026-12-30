@@ -13,6 +13,14 @@
 # tab_next: focuses the next open note tab (wraps around)
 # tab_previous: focuses the previous open note tab (wraps around)
 # tab_close: closes the focused note tab, asking first if it has unsaved changes
+# tab_close_others: closes every tab but the focused one
+#
+# command_palette: lists every action available right now; choose one by name
+# quick_switcher: jumps to a note by fuzzy-matching its name
+# backlinks: lists the notes that link to the open note
+# history_back / history_forward: walks the notes visited in this session
+# copy_note_path: copies the open note's path to the clipboard
+# focus_explorer / focus_note_editor: moves focus to that pane
 #
 # Splash commands:
 #
@@ -25,6 +33,14 @@
 # explorer_up: moves selector up
 # explorer_down: moves selector down
 # explorer_open: opens the selected note in note viewer
+# explorer_enter: opens a folder, or opens a note and focuses it
+# explorer_expand: expands a folder, or opens a note like explorer_enter
+# explorer_collapse: collapses a folder, or selects the containing folder
+# explorer_new_note: asks for a name and creates the note in the selected folder
+# explorer_delete: moves the selected note or folder to the vault's .trash (asks first)
+# explorer_move: moves the selected note or folder into another folder
+# explorer_open_in_new_tab: opens the selected note in a new tab (a plain open
+#   replaces the current tab, like following a link in a browser)
 # explorer_sort: toggles note and folder sorting between A-z and Z-a
 # explorer_toggle: toggles explorer pane
 # explorer_toggle_outline: toggles outline pane
@@ -176,8 +192,15 @@ key_bindings = [
  { key = "<leader>v", command = "vault_selector_modal_toggle" },
  { key = "<leader>d", command = "debug_log_toggle" },
  { key = "<leader>t", command = "theme_selector_modal_toggle" },
- { key = "ctrl+n", command = "tab_next" },
- { key = "ctrl+p", command = "tab_previous" },
+ { key = ":", command = "command_palette" },
+ { key = "ctrl+k", command = "command_palette" },
+ { key = "ctrl+p", command = "quick_switcher" },
+ { key = "/", command = "search_toggle" },
+ { key = "ctrl+f", command = "search_toggle" },
+ { key = "alt+left", command = "history_back" },
+ { key = "alt+right", command = "history_forward" },
+ { key = "ctrl+page_down", command = "tab_next" },
+ { key = "ctrl+page_up", command = "tab_previous" },
  { key = "ctrl+w", command = "tab_close" },
  { key = "L", command = "tab_next" },
  { key = "H", command = "tab_previous" },
@@ -203,17 +226,25 @@ key_bindings = [
  { key = "up", command = "explorer_up" },
  { key = "down", command = "explorer_down" },
  { key = "t", command = "explorer_toggle" },
- { key = "h", command = "explorer_hide_pane" },
- { key = "l", command = "explorer_expand_pane" },
- { key = "left", command = "explorer_hide_pane" },
- { key = "right", command = "explorer_expand_pane" },
+ { key = "h", command = "explorer_collapse" },
+ { key = "l", command = "explorer_expand" },
+ { key = "left", command = "explorer_collapse" },
+ { key = "right", command = "explorer_expand" },
+ { key = "ctrl+left", command = "explorer_hide_pane" },
+ { key = "ctrl+right", command = "explorer_expand_pane" },
  { key = "s", command = "explorer_sort" },
- { key = "n", command = "explorer_new_untitled_note" },
+ { key = "n", command = "explorer_new_note" },
+ { key = "d", command = "explorer_delete" },
+ { key = "delete", command = "explorer_delete" },
+ { key = "m", command = "explorer_move" },
+ { key = "shift+o", command = "explorer_open_in_new_tab" },
+ { key = "y", command = "copy_note_path" },
+ { key = "backspace", command = "history_back" },
  { key = "shift+n", command = "explorer_new_untitled_folder" },
  { key = "r", command = "explorer_toggle_input_rename" },
  { key = "tab", command = "explorer_switch_pane_next" },
  { key = "shift+backtab", command = "explorer_switch_pane_previous" },
- { key = "enter", command = "explorer_open" },
+ { key = "enter", command = "explorer_enter" },
  { key = "ctrl+b", command = "explorer_toggle" },
  { key = "ctrl+u", command = "explorer_scroll_up_half_page" },
  { key = "ctrl+d", command = "explorer_scroll_down_half_page" },
@@ -235,6 +266,7 @@ key_bindings = [
  { key = "shift+backtab", command = "outline_switch_pane_previous" },
  { key = "enter", command = "outline_expand" },
  { key = "g", command = "outline_select" },
+ { key = "esc", command = "focus_note_editor" },
  { key = "ctrl+shift+up", command = "explorer_scroll_to_top" },
  { key = "ctrl+shift+down", command = "explorer_scroll_to_bottom" },
 ]
@@ -250,7 +282,7 @@ sync = "read"
 
 [note_editor]
 # The editor is experimental
-experimental = false
+experimental = true
 vim_mode = false
 # The view a note opens in: "read" or "edit". "edit" needs the experimental
 # editor; without it the note opens in "read".
@@ -259,7 +291,7 @@ default_mode = "read"
 # once no key has been pressed in the editor for autosave_delay_ms, when
 # leaving the edit view, switching or closing the tab, opening another note,
 # moving focus to another pane, and on quit.
-autosave = false
+autosave = true
 autosave_delay_ms = 1000
 key_bindings = [
  { key = "k", command = "note_editor_cursor_up" },
@@ -284,7 +316,7 @@ key_bindings = [
  { key = "i", command = "note_editor_experimental_set_edit_view" },
  { key = "ctrl+e", command = "note_editor_experimental_toggle_view" },
  { key = "shift+r", command = "note_editor_experimental_set_read_view" },
- { key = "ctrl+x", command = "note_editor_experimental_save" },
+ { key = "ctrl+s", command = "note_editor_experimental_save" },
  { key = "esc", command = "note_editor_experimental_exit" },
  { key = "h", command = "note_editor_experimental_cursor_left" },
  { key = "l", command = "note_editor_experimental_cursor_right" },
@@ -299,6 +331,10 @@ key_bindings = [
 read_key_bindings = [
  { key = "]", command = "note_editor_next_link" },
  { key = "[", command = "note_editor_previous_link" },
+ { key = "esc", command = "focus_explorer" },
+ { key = "backspace", command = "history_back" },
+ { key = "b", command = "backlinks" },
+ { key = "y", command = "copy_note_path" },
 ]
 
 [input_modal]

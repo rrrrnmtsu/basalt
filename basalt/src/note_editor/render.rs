@@ -1805,7 +1805,15 @@ fn table_column_widths(
         for (column, cell) in row.iter().enumerate() {
             let longest_word = cell
                 .split_whitespace()
-                .map(|w| w.width())
+                .map(|w| {
+                    if w.chars()
+                        .any(|c| unicode_width::UnicodeWidthChar::width(c) == Some(2))
+                    {
+                        2
+                    } else {
+                        w.width()
+                    }
+                })
                 .max()
                 .unwrap_or(0);
             natural[column] = natural[column].max(cell.width());

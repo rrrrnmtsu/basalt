@@ -13,13 +13,17 @@ use crate::config::Theme;
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ThemeSelectorState {
     pub(crate) items: Vec<(String, Theme)>,
-    list_state: ListState,
+    pub(crate) list_state: ListState,
+    pub(crate) rows: Rect,
+    pub(crate) panel: Rect,
 }
 
 impl ThemeSelectorState {
     pub fn new(items: Vec<(String, Theme)>) -> Self {
         Self {
             items,
+            rows: Rect::default(),
+            panel: Rect::default(),
             list_state: ListState::default().with_selected(Some(0)),
         }
     }
@@ -74,6 +78,8 @@ impl StatefulWidget for ThemeSelector {
     type State = ThemeSelectorState;
 
     fn render(self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
+        state.panel = area;
+        state.rows = Block::bordered().inner(area);
         let items: Vec<ListItem> = state
             .items
             .iter()

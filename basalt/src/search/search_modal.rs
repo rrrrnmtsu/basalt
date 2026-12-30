@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use unicode_width::UnicodeWidthStr;
+
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Constraint, Flex, Layout, Rect},
@@ -39,14 +41,20 @@ impl SearchModal {
         area
     }
 
-    fn render_input(&self, buf: &mut Buffer, area: Rect, state: &SearchState) {
+    fn render_input(&self, buf: &mut Buffer, area: Rect, state: &mut SearchState) {
+        let (display, columns) = state
+            .query
+            .window((area.width as usize).saturating_sub(self.prompt.width()));
         Line::from(vec![
             Span::styled(self.prompt.as_str(), Style::new().fg(self.theme.accent)),
-            Span::styled(state.query.value(), Style::new().fg(self.theme.text)),
+            Span::styled(display, Style::new().fg(self.theme.text)),
         ])
         .render(area, buf);
 
-        let cursor_x = area.x + self.prompt.chars().count() as u16 + state.query.cursor() as u16;
+        // Display columns, not chars: each Japanese character takes two.
+        let cursor_x = area.x + self.prompt.width() as u16 + columns as u16;
+        state.terminal_cursor =
+            (cursor_x < area.right()).then_some(ratatui::layout::Position::new(cursor_x, area.y));
         if cursor_x < area.right() {
             buf.set_style(
                 Rect::new(cursor_x, area.y, 1, 1),
@@ -98,6 +106,8 @@ impl StatefulWidget for SearchModal {
         let [prompt_area, list_area] =
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
 
+        state.panel = area;
+        state.rows = list_area;
         self.render_input(buf, prompt_area, state);
 
         if state.query.is_empty() {

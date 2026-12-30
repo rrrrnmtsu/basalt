@@ -31,6 +31,8 @@ pub enum Message {
     ToggleExplorer,
     SwitchPaneNext,
     SwitchPanePrevious,
+    /// Click on a visible row: select it and jump the note there.
+    ClickRow(u16),
 }
 
 pub fn update<'a>(message: &Message, state: &mut OutlineState) -> Option<AppMessage<'a>> {
@@ -50,6 +52,11 @@ pub fn update<'a>(message: &Message, state: &mut OutlineState) -> Option<AppMess
             return Some(AppMessage::SetActivePane(ActivePane::NoteEditor));
         }
         Message::Toggle => state.toggle(),
+        Message::ClickRow(row) => {
+            if state.select_visible_row(*row) {
+                return update(&Message::Select, state);
+            }
+        }
         Message::Select => {
             if let Some(item) = state.selected() {
                 // This is a block idx, not a source range offset
@@ -191,7 +198,7 @@ impl StatefulWidget for Outline {
             .style(Style::new().fg(state.theme.text).bg(pane.background))
             .border_style(Style::new().fg(pane.border(active)))
             .title(if state.is_open() {
-                format!(" {} Outline ", state.symbols.pane_open)
+                format!(" {} 見出し ", state.symbols.pane_open)
             } else {
                 format!(" {} ", state.symbols.pane_close)
             })
@@ -202,6 +209,7 @@ impl StatefulWidget for Outline {
             block = block.border_type(line);
         }
 
+        state.list_area = block.inner(area);
         let items = if state.is_open() {
             state.items.to_list_items(&state.symbols, &state.theme)
         } else {

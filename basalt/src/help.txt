@@ -14,6 +14,46 @@
 ───────────────────────────────────────────────────────────────────────────────
                                   %version-notice
 
+クイックガイド（この fork で追加した操作）
+
+  迷ったら  ‹:› か ‹Ctrl+K› でコマンド一覧。名前で探して ‹Enter› で実行できる。
+  画面下のステータス行には「いま押せるキー」だけが出る。クリックでも実行できる。
+
+  探す・移動する
+    ‹Ctrl+P›      ノートを名前で開く（あいまい検索・日本語可）
+    ‹/› ‹Ctrl+F›  vault 全体を全文検索
+    ‹b›           このノートへの被リンク一覧（閲覧中）
+    ‹⌫› ‹Alt+←›   前に見ていたノートへ戻る   ‹Alt+→› 進む
+    ‹Enter›       ファイル一覧: フォルダを開く / ノートを開いて本文へ
+    ‹← / h›       フォルダを閉じる・親フォルダへ   ‹→ / l› 開く
+    ‹Esc›         ひとつ手前へ戻るだけ（終了はしない。終了は ‹q›）
+
+  タブ
+    普通に開く（クリック・Enter・リンク・Ctrl+P）と今のタブの中身が入れ替わる
+    ‹O› / 中クリック / Ctrl(Cmd)+クリック / 右クリック→新しいタブで開く
+    ‹Ctrl+W› タブを閉じる   タブを中クリックでも閉じる
+    ‹H / L› 前 / 次のタブ   「他のタブをすべて閉じる」は ‹:› から
+
+  ファイル操作（ファイル一覧で）
+    ‹n› 名前を付けて新規ノート   ‹N› 新規フォルダ   ‹r› 名前を変更
+    ‹m› 別フォルダへ移動          ‹d› 削除（確認あり。vault の .trash へ）
+    ‹y› パスをコピー
+
+  編集（‹i› で編集、‹Esc› で閲覧へ。変更は自動保存）
+    ‹Ctrl+S› 保存   ‹Ctrl+Z / Ctrl+Y› 元に戻す / やり直し
+    ‹Shift+矢印› 範囲選択   ‹Ctrl+L› 全選択
+    ‹Ctrl+C / Ctrl+X / Ctrl+V› コピー / 切り取り / 貼り付け
+
+  マウス
+    クリック          ペイン・行・タブを選ぶ（ノートは一覧にフォーカスを残したまま表示）
+    ダブルクリック    ノートを開いて本文へ
+    右クリック        その場で使える操作のメニュー
+    ホイール          ポインタの下のペインをスクロール
+    境界をドラッグ    ペイン幅を変える（ダブルクリックで既定幅。次回も同じ幅で開く）
+    中クリック(タブ)  タブを閉じる
+
+───────────────────────────────────────────────────────────────────────────────
+
 DISCLAIMER
 
   Basalt is in its early stages, with a very limited set of features, and is
@@ -172,12 +212,37 @@ INTERFACE
       WARNING: Edit mode key mappings cannot be modified through configuration.
 
       SUPPORTED OPERATIONS:
-        • Character insertion
+        • Character insertion, including pasted text
         • Character deletion (backspace and delete)
-        • Navigation (arrow keys, word jumping)
+        • Navigation (arrow keys, word jumping, page and document jumps)
         • Newline insertion (Enter)
+        • Selection, clipboard copy/cut/paste and undo/redo (vim_mode = false)
 
-      EDITING COMMANDS
+      EDITING COMMANDS (vim_mode = false)
+
+        ‹Shift+Arrows›           Extend the selection
+        ‹Shift+Home› ‹Shift+End› Select to line start / end
+        ‹Ctrl+L›                 Select all
+        ‹Ctrl+C›                 Copy selection to clipboard
+        ‹Ctrl+X›                 Cut selection (or current line) to clipboard
+        ‹Ctrl+V›                 Paste from clipboard
+        ‹Ctrl+Z›                 Undo
+        ‹Ctrl+Y› ‹Ctrl+Shift+Z›  Redo
+        ‹Ctrl+S›                 Save note
+        ‹Ctrl+A› ‹Ctrl+E›        Move to line start / end
+        ‹Home› ‹End›             Move to line start / end
+        ‹Ctrl+Home› ‹Ctrl+End›   Move to document start / end
+        ‹Ctrl+← →› ‹Alt+← →›     Move by word (also ‹Alt+B› / ‹Alt+F›)
+        ‹PageUp› ‹PageDown›      Move by a screen
+        ‹Backspace›              Delete character before cursor (or selection)
+        ‹Delete›                 Delete character after cursor (or selection)
+        ‹Enter›                  Insert newline
+        ‹Ctrl+K›                 Cut to end of line (to clipboard)
+        ‹Esc›                    Clear the selection, then exit edit mode
+
+        Typing, Enter and Backspace replace or remove the selection.
+
+      EDITING COMMANDS (vim insert mode)
 
         ‹Backspace›              Delete character before cursor
         ‹Delete›                 Delete character after cursor
@@ -185,7 +250,7 @@ INTERFACE
         ‹Ctrl+K›                 Cut to end of line (to clipboard)
         ‹Ctrl+X›                 Save note
         ‹Ctrl+E›                 Toggle to read mode
-        ‹Esc›                    Exit edit mode
+        ‹Esc›                    Exit insert mode
 
       LINK COMPLETION
 

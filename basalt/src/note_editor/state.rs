@@ -51,6 +51,10 @@ pub enum View {
 pub enum SelectionMode {
     Char,
     Line,
+    /// Modeless (non-vim) selection: the half-open range between anchor and
+    /// cursor, like a GUI editor. The cursor sits *after* the last selected
+    /// character instead of on it.
+    Span,
 }
 
 /// `anchor` is the source byte offset where selection began; the moving end is
@@ -106,6 +110,14 @@ struct Snapshot {
     offset: usize,
 }
 
+/// The kind of edit an open undo group is collecting, so consecutive typed
+/// characters (or backspaces) undo together instead of one at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditGroup {
+    Typing { after_whitespace: bool },
+    Deleting,
+}
+
 const YANK_FLASH_DURATION: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Debug)]
@@ -138,12 +150,12 @@ pub enum Mode {
 impl Mode {
     pub fn label(self) -> &'static str {
         match self {
-            Mode::Insert => "INSERT",
-            Mode::Normal => "NORMAL",
-            Mode::Visual => "VISUAL",
-            Mode::VisualLine => "V-LINE",
-            Mode::Edit => "EDIT",
-            Mode::Read => "READ",
+            Mode::Insert => "挿入",
+            Mode::Normal => "ノーマル",
+            Mode::Visual => "選択",
+            Mode::VisualLine => "行選択",
+            Mode::Edit => "編集",
+            Mode::Read => "閲覧",
         }
     }
 
@@ -206,6 +218,12 @@ pub struct NoteEditorState<'a> {
     /// position would temporarily resolve to a different block.
     editing_block: Option<usize>,
     pub(crate) terminal_cursor: Option<Position>,
+    /// The text area (terminal coordinates, gutter excluded) of the last
+    /// render, used to map mouse positions back to source offsets.
+    pub(crate) text_area: Rect,
+    /// Where the last mouse click landed; a drag selects from here.
+    pub(crate) mouse_anchor: Option<usize>,
+    edit_group: Option<EditGroup>,
     image_context: ImageContext,
 }
 
@@ -243,6 +261,9 @@ impl<'a> NoteEditorState<'a> {
             redo_stack: Vec::new(),
             editing_block: None,
             terminal_cursor: None,
+            text_area: Rect::default(),
+            mouse_anchor: None,
+            edit_group: None,
             image_context: ImageContext::default(),
         }
     }
@@ -285,6 +306,10 @@ impl<'a> NoteEditorState<'a> {
 
     pub fn viewport(&self) -> &Viewport {
         &self.viewport
+    }
+
+    pub(crate) fn viewport_mut(&mut self) -> &mut Viewport {
+        &mut self.viewport
     }
 
     pub fn link_sources(&self) -> Vec<Range<usize>> {
@@ -639,6 +664,11 @@ impl<'a> NoteEditorState<'a> {
                 self.ensure_cursor_visible();
             }
             View::Edit(..) => {
+                // Without vim there is no normal mode to land in: the edit view
+                // is always ready for typing.
+                if !self.vim_mode {
+                    self.insert_mode = true;
+                }
                 self.enter_insert(block_idx);
                 self.update_layout();
                 self.cursor.update(
@@ -794,6 +824,20 @@ impl<'a> NoteEditorState<'a> {
         self.selection = None;
     }
 
+    /// Starts a selection anchored at the cursor unless one is already open.
+    pub fn ensure_selection(&mut self, mode: SelectionMode) {
+        if self.selection.is_none() {
+            self.selection = Some(Selection {
+                anchor: self.cursor.source_offset(),
+                mode,
+            });
+        }
+    }
+
+    pub fn set_selection(&mut self, anchor: usize, mode: SelectionMode) {
+        self.selection = Some(Selection { anchor, mode });
+    }
+
     pub fn has_pending_count(&self) -> bool {
         self.pending_count.is_some()
     }
@@ -928,7 +972,7 @@ impl<'a> NoteEditorState<'a> {
 
     fn snapshot(&self) -> Snapshot {
         Snapshot {
-            content: self.content.clone(),
+            content: self.live_content().into_owned(),
             offset: self.cursor.source_offset(),
         }
     }
@@ -937,6 +981,35 @@ impl<'a> NoteEditorState<'a> {
     pub fn mark_undo_point(&mut self) {
         self.undo_stack.push(self.snapshot());
         self.redo_stack.clear();
+    }
+
+    /// Opens an undo point before an edit of `group`'s kind unless the edit
+    /// continues the open group. Typing groups by word: whitespace after a
+    /// word, or a newline, starts a fresh step.
+    pub(crate) fn begin_edit(&mut self, group: EditGroup) {
+        let continues = match (self.edit_group, group) {
+            (
+                Some(EditGroup::Typing { after_whitespace }),
+                EditGroup::Typing {
+                    after_whitespace: now,
+                },
+            ) => after_whitespace || !now,
+            (Some(EditGroup::Deleting), EditGroup::Deleting) => true,
+            _ => false,
+        };
+        if !continues {
+            self.mark_undo_point();
+        }
+        self.edit_group = Some(group);
+    }
+
+    pub(crate) fn set_edit_group(&mut self, group: Option<EditGroup>) {
+        self.edit_group = group;
+    }
+
+    /// Closes the open undo group so the next edit records its own step.
+    pub fn break_edit_group(&mut self) {
+        self.edit_group = None;
     }
 
     pub fn undo(&mut self) -> bool {
@@ -1041,6 +1114,7 @@ impl<'a> NoteEditorState<'a> {
         let (lo, hi) = (anchor.min(cursor), anchor.max(cursor));
 
         let range = match selection.mode {
+            SelectionMode::Span => lo..hi,
             SelectionMode::Char => {
                 let end = hi + content[hi..].chars().next().map_or(0, char::len_utf8);
                 lo..end
@@ -1069,7 +1143,10 @@ impl<'a> NoteEditorState<'a> {
 
     pub fn selected_text(&self) -> Option<String> {
         let range = self.selection_range()?;
-        self.live_content().get(range).map(str::to_string)
+        self.live_content()
+            .get(range)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
     }
 
     /// Flashes `range` to acknowledge a yank. The highlight fades on its own
@@ -1252,7 +1329,7 @@ impl<'a> NoteEditorState<'a> {
             .scroll_down(amount.saturating_sub(consumed), self.max_scroll_top());
     }
 
-    fn max_scroll_top(&self) -> usize {
+    pub(crate) fn max_scroll_top(&self) -> usize {
         self.virtual_document
             .height()
             .saturating_sub(self.viewport.height as usize)

@@ -24,6 +24,7 @@ const DEBOUNCE: Duration = Duration::from_millis(250);
 type VaultDebouncer = Debouncer<RecommendedWatcher, RecommendedCache>;
 
 pub struct VaultWatcher {
+    fallback: Option<(std::time::Instant, HashSet<PathBuf>)>,
     debouncer: VaultDebouncer,
     rx: Receiver<Vec<PathBuf>>,
     path: PathBuf,
@@ -77,7 +78,15 @@ impl VaultWatcher {
             }
         };
 
+        // A symlink can lose native notifications on macOS. Compare names only,
+        // so editing a note never causes a spurious tree reload.
+        let fallback = if cfg!(target_os = "macos") && path.is_symlink() {
+            Some((std::time::Instant::now(), tree_names(&root, &filter)))
+        } else {
+            None
+        };
         Ok(VaultWatcher {
+            fallback,
             debouncer,
             rx,
             path: path.to_path_buf(),
@@ -100,6 +109,14 @@ impl VaultWatcher {
                 self.update_watches(path);
             }
             received |= paths.iter().any(|p| has_relevant_extension(p));
+        }
+        if let Some((last, files)) = &mut self.fallback {
+            if received || last.elapsed() >= Duration::from_secs(2) {
+                let now = tree_names(&self.root, &self.filter);
+                received |= *files != now;
+                *files = now;
+                *last = std::time::Instant::now();
+            }
         }
         received
     }
@@ -178,6 +195,18 @@ fn subdirs(root: &Path, filter: &VaultFilter, dir: &Path) -> Vec<PathBuf> {
 
 /// Returns false for events that leave the vault's tree as it was: reads, and writes to the
 /// content or metadata of an existing entry.
+fn tree_names(root: &Path, filter: &VaultFilter) -> HashSet<PathBuf> {
+    let mut files = HashSet::new();
+    for dir in std::iter::once(root.to_owned()).chain(subdirs(root, filter, root)) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if !is_ignored(root, filter, &p) && has_relevant_extension(&p) && !p.is_symlink() {
+                files.insert(p);
+            }
+        }
+    }
+    files
+}
 fn changes_tree(kind: &EventKind) -> bool {
     !matches!(
         kind,

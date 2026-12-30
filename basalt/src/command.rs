@@ -17,7 +17,7 @@ use std::{
 use tracing::error;
 
 use crate::{
-    app::{Message, ScrollAmount},
+    app::{ActivePane, Message, ScrollAmount},
     debug_log, explorer, help_modal, input, note_editor,
     note_editor::state::Operator,
     note_editor::Direction,
@@ -178,11 +178,45 @@ pub(crate) enum Command {
 
     Exec(String),
     Spawn(String),
+
+    Palette,
+    QuickSwitcher,
+    Backlinks,
+    HistoryBack,
+    HistoryForward,
+    CopyNotePath,
+    FocusExplorer,
+    FocusNoteEditor,
+    ExplorerEnter,
+    ExplorerCollapse,
+    ExplorerExpand,
+    ExplorerNewNote,
+    ExplorerDelete,
+    ExplorerMove,
+    ExplorerOpenInNewTab,
+    TabCloseOthers,
 }
 
 fn str_to_command(s: &str) -> Option<Command> {
     match s {
         "quit" => Some(Command::Quit),
+
+        "command_palette" => Some(Command::Palette),
+        "quick_switcher" => Some(Command::QuickSwitcher),
+        "backlinks" => Some(Command::Backlinks),
+        "history_back" => Some(Command::HistoryBack),
+        "history_forward" => Some(Command::HistoryForward),
+        "copy_note_path" => Some(Command::CopyNotePath),
+        "focus_explorer" => Some(Command::FocusExplorer),
+        "focus_note_editor" => Some(Command::FocusNoteEditor),
+        "explorer_enter" => Some(Command::ExplorerEnter),
+        "explorer_collapse" => Some(Command::ExplorerCollapse),
+        "explorer_expand" => Some(Command::ExplorerExpand),
+        "explorer_new_note" => Some(Command::ExplorerNewNote),
+        "explorer_delete" => Some(Command::ExplorerDelete),
+        "explorer_move" => Some(Command::ExplorerMove),
+        "explorer_open_in_new_tab" => Some(Command::ExplorerOpenInNewTab),
+        "tab_close_others" => Some(Command::TabCloseOthers),
 
         "splash_up" => Some(Command::SplashUp),
         "splash_down" => Some(Command::SplashDown),
@@ -372,6 +406,25 @@ impl From<Command> for Message<'_> {
     fn from(value: Command) -> Self {
         match value {
             Command::Quit => Message::Quit,
+
+            Command::Palette => Message::OpenPalette,
+            Command::QuickSwitcher => Message::OpenSwitcher,
+            Command::Backlinks => Message::OpenBacklinks,
+            Command::HistoryBack => Message::HistoryBack,
+            Command::HistoryForward => Message::HistoryForward,
+            Command::CopyNotePath => Message::CopyNotePath,
+            Command::FocusExplorer => Message::FocusPane(ActivePane::Explorer),
+            Command::FocusNoteEditor => Message::FocusPane(ActivePane::NoteEditor),
+            Command::ExplorerEnter => Message::Explorer(explorer::Message::Enter),
+            Command::ExplorerCollapse => Message::Explorer(explorer::Message::Collapse),
+            Command::ExplorerExpand => Message::Explorer(explorer::Message::Expand),
+            Command::ExplorerNewNote => Message::NewNotePrompt,
+            Command::ExplorerDelete => Message::RequestDelete,
+            Command::ExplorerMove => Message::OpenMovePicker,
+            Command::ExplorerOpenInNewTab => {
+                Message::InNewTab(Box::new(Message::Explorer(explorer::Message::Enter)))
+            }
+            Command::TabCloseOthers => Message::CloseOtherTabs,
 
             Command::SplashUp => Message::Splash(splash_modal::Message::Up),
             Command::SplashDown => Message::Splash(splash_modal::Message::Down),
@@ -712,7 +765,12 @@ pub fn sync_command<'a>(
         note_name,
         note_path,
         |command, args| {
-            if let Err(error) = process::Command::new(command).arg(args.join(" ")).status() {
+            // The child (e.g. vi) would otherwise receive basalt's mouse
+            // reports as garbage input.
+            let _ = stdout().execute(ratatui::crossterm::event::DisableMouseCapture);
+            let status = process::Command::new(command).arg(args.join(" ")).status();
+            let _ = stdout().execute(ratatui::crossterm::event::EnableMouseCapture);
+            if let Err(error) = status {
                 error!(?error, command, "exec command failed");
                 return None;
             }

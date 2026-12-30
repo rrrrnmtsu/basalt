@@ -5,5 +5,5 @@ expression: terminal.backend()
 "                              "
 "╭ Input: ────────────────────╮"
 "│ Hello world                │"
-"╰ Editing ───────────────────╯"
+"╰ ↵ 決定  Esc 中止 ──────────╯" Hidden by multi-width symbols: [(5, " "), (7, " "), (15, " "), (17, " ")]
 "                              "

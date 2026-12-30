@@ -65,12 +65,82 @@ impl ConfigSection<'_> {
         self.key_bindings.get(&s).cloned()
     }
 
+    /// The key to show next to an action: `preferred` when it is one of the
+    /// keys bound to `message` (so a hint says ↵ rather than an alias like
+    /// `gd`), otherwise the shortest binding.
+    pub fn key_for(&self, message: &Message<'_>) -> Option<String> {
+        self.key_for_preferring(message, "")
+    }
+
+    pub fn key_for_preferring(&self, message: &Message<'_>, preferred: &str) -> Option<String> {
+        let keys: Vec<String> = self
+            .key_bindings
+            .iter()
+            .filter(|(_, bound)| *bound == message)
+            .map(|(key, _)| pretty_key(key))
+            .collect();
+        keys.iter()
+            .find(|key| *key == preferred)
+            .or_else(|| {
+                keys.iter()
+                    .min_by_key(|key| (key.chars().count(), key.contains('-')))
+            })
+            .cloned()
+    }
+
     pub fn is_sequence_prefix(&self, keys: &[Keystroke]) -> bool {
         let s: String = keys.iter().map(|k| k.to_string()).collect();
 
         self.key_bindings
             .keys()
             .any(|k| k.starts_with(&s) && k.len() > s.len())
+    }
+}
+
+/// Renders a binding the way people write it: `control-p` → `^P`, the space
+/// leader chord `Spaces` → `Space s`.
+pub fn pretty_key(key: &str) -> String {
+    // crossterm names keys after the platform: on macOS Backspace prints as
+    // "Delete" and forward-delete as "Fwd Del".
+    let platform: &[(&str, &str)] = if cfg!(target_os = "macos") {
+        &[("Fwd_Del", "Del"), ("Delete", "⌫")]
+    } else {
+        &[("Delete", "Del")]
+    };
+    let named = [
+        ("shift-Back_Tab", "S-Tab"),
+        ("shift+control-", "S-^"),
+        ("control-", "^"),
+        ("alt-", "M-"),
+        ("shift-", "S-"),
+        ("Return", "↵"),
+        ("Enter", "↵"),
+        ("Backspace", "⌫"),
+        ("Left", "←"),
+        ("Right", "→"),
+        ("Up", "↑"),
+        ("Down", "↓"),
+        ("Page_Up", "PgUp"),
+        ("Page_Down", "PgDn"),
+    ];
+    let mut out = key.to_string();
+    for (from, to) in platform.iter().copied().chain(named) {
+        out = out.replace(from, to);
+    }
+    // `^p` reads better as `^P`, like every terminal manual writes it.
+    let mut pretty = String::new();
+    let mut chars = out.chars().peekable();
+    while let Some(c) = chars.next() {
+        pretty.push(c);
+        if c == '^' {
+            if let Some(next) = chars.next() {
+                pretty.extend(next.to_uppercase());
+            }
+        }
+    }
+    match pretty.strip_prefix("Space") {
+        Some(rest) if !rest.is_empty() => format!("Space {rest}"),
+        _ => pretty,
     }
 }
 
@@ -509,6 +579,53 @@ pub fn save_theme(name: &str) -> Result<std::path::PathBuf, ConfigError> {
     Ok(path)
 }
 
+/// Pane widths the user dragged to, remembered across runs in
+/// `$config/basalt/ui.toml` (kept out of config.toml so a drag never rewrites
+/// the user's hand-edited config).
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, serde::Serialize)]
+pub struct PaneWidths {
+    pub explorer: u16,
+    pub outline: u16,
+}
+
+impl Default for PaneWidths {
+    fn default() -> Self {
+        Self {
+            explorer: 35,
+            outline: 35,
+        }
+    }
+}
+
+impl PaneWidths {
+    pub const MIN: u16 = 16;
+
+    fn path() -> Option<std::path::PathBuf> {
+        choose_base_strategy()
+            .ok()
+            .map(|strategy| strategy.config_dir().join("basalt/ui.toml"))
+    }
+
+    pub fn load() -> Self {
+        Self::path()
+            .and_then(|path| read_to_string(path).ok())
+            .and_then(|content| toml::from_str(&content).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let Some(path) = Self::path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(content) = toml::to_string(self) {
+            let _ = std::fs::write(path, content);
+        }
+    }
+}
+
 const BASE_CONFIGURATION_STR: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml"));
 
@@ -792,6 +909,35 @@ mod tests {
         assert_eq!(
             Config::default().merge(Config::from(dummy_toml_config)),
             expected_config
+        );
+    }
+}
+
+#[cfg(test)]
+mod key_display_tests {
+    use super::*;
+
+    #[test]
+    fn bindings_render_in_conventional_notation() {
+        assert_eq!(pretty_key("control-p"), "^P");
+        assert_eq!(pretty_key("Spaces"), "Space s");
+        assert_eq!(pretty_key("Return"), "↵");
+        if cfg!(target_os = "macos") {
+            assert_eq!(pretty_key("Delete"), "⌫", "macOS Backspace");
+            assert_eq!(pretty_key("Fwd_Del"), "Del");
+        }
+        assert_eq!(pretty_key("shift-Back_Tab"), "S-Tab");
+        assert_eq!(pretty_key("shift+control-Up"), "S-^↑");
+    }
+
+    #[test]
+    fn key_for_prefers_the_shortest_binding() {
+        let config: Config = toml::from_str::<TomlConfig>(BASE_CONFIGURATION_STR)
+            .unwrap()
+            .into();
+        assert_eq!(
+            config.global.key_for(&Message::TabNext).as_deref(),
+            Some("L")
         );
     }
 }

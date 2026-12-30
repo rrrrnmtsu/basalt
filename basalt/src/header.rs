@@ -29,12 +29,15 @@ fn truncate(label: &str, max_width: usize, ellipsis: &str) -> String {
     // Leave room for the ellipsis
     let max_width = max_width.saturating_sub(ellipsis.width());
 
-    let mut truncated = label
-        .char_indices()
-        .take_while(|(i, _)| *i < max_width)
-        .map(|(_, c)| c)
-        .collect::<String>();
-
+    let mut truncated = String::new();
+    let mut used = 0;
+    for c in label.chars() {
+        used += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used > max_width {
+            break;
+        }
+        truncated.push(c);
+    }
     truncated.push_str(ellipsis);
     truncated
 }
@@ -49,18 +52,49 @@ impl<'a, 'b> Header<'a, 'b> {
     }
 }
 
+fn brand_text(preset: Preset) -> &'static str {
+    if preset == Preset::Ascii {
+        " Basalt "
+    } else {
+        " ⋅𝕭𝖆𝖘𝖆𝖑𝖙⋅ "
+    }
+}
+
+/// Tab width and the `start..end` window of tabs that fit, keeping the active
+/// tab roughly centred when they don't all fit.
+fn visible_tabs(available: usize, count: usize, active: usize) -> (usize, usize, usize) {
+    let tab_width = (available / count.max(1)).clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH);
+    let fit_count = (available / tab_width).clamp(1, count.max(1));
+    let start = active.saturating_sub(fit_count / 2);
+    let end = (start + fit_count).min(count);
+    let start = end.saturating_sub(fit_count);
+    (tab_width, start, end)
+}
+
+/// The tab drawn at column `x` of the header `area`, mirroring `render`.
+pub fn tab_at(area: Rect, preset: Preset, tabs: &Tabs, x: u16) -> Option<usize> {
+    let brand_width = (Line::from(brand_text(preset)).width() as u16).min(area.width);
+    let tabs_x = area.x + brand_width;
+    if x < tabs_x || tabs.is_empty() {
+        return None;
+    }
+    let available = usize::from(area.width - brand_width);
+    let (tab_width, start, end) = visible_tabs(available, tabs.len(), tabs.active_index());
+    let index = start + usize::from(x - tabs_x) / tab_width;
+    (index < end).then_some(index)
+}
+
 impl Widget for Header<'_, '_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         Block::new()
             .style(Style::new().bg(self.theme.background))
             .render(area, buf);
 
-        let brand_text = if self.symbols.preset == Preset::Ascii {
-            " Basalt "
-        } else {
-            " ⋅𝕭𝖆𝖘𝖆𝖑𝖙⋅ "
-        };
-        let brand = Line::from(Span::from(brand_text).fg(self.theme.accent).bold());
+        let brand = Line::from(
+            Span::from(brand_text(self.symbols.preset))
+                .fg(self.theme.accent)
+                .bold(),
+        );
 
         let brand_width = (brand.width() as u16).min(area.width);
         let [brand_area, tabs_area] =
@@ -86,7 +120,7 @@ impl Widget for Header<'_, '_> {
         }
 
         let available = tabs_area.width as usize;
-        let tab_width = (available / titles.len()).clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH);
+        let (tab_width, _, _) = visible_tabs(available, titles.len(), 0);
         let inner = tab_width.saturating_sub(1);
 
         let background = self.theme.background;
@@ -148,10 +182,7 @@ impl Widget for Header<'_, '_> {
             tabs.push(tab);
         }
 
-        let fit_count = (available / tab_width).clamp(1, tabs.len());
-        let start = active_index.saturating_sub(fit_count / 2);
-        let end = (start + fit_count).min(tabs.len());
-        let start = end.saturating_sub(fit_count);
+        let (_, start, end) = visible_tabs(available, tabs.len(), active_index);
 
         let visible: Vec<Span> = tabs[start..end]
             .iter()
@@ -377,6 +408,7 @@ mod tests {
 
     #[test]
     fn truncate_reserves_room_for_the_ellipsis() {
+        assert_eq!(truncate("東京営業日報", 7, "…"), "東京営…");
         assert_eq!(truncate("short", 10, "…"), "short");
         // The unicode ellipsis is one column; the ASCII fallback is three.
         assert_eq!(truncate("a-long-name", 6, "…"), "a-lon…");

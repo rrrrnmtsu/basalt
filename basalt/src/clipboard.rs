@@ -1,4 +1,5 @@
-//! Copy text to the host clipboard without a system clipboard dependency.
+//! Copy text to (and read it back from) the host clipboard without a system
+//! clipboard dependency.
 //!
 //! Two best-effort paths run together: a native clipboard utility (`pbcopy`,
 //! `wl-copy`, `xclip`, `xsel`, or `clip`) which is reliable locally, and an
@@ -21,6 +22,43 @@ pub fn copy(text: &str) -> io::Result<()> {
     } else {
         osc52
     }
+}
+
+/// Reads the clipboard through the first platform utility that succeeds
+/// (`pbpaste`, `wl-paste`, `xclip`, `xsel` or PowerShell's `Get-Clipboard`).
+/// OSC 52 reads need an asynchronous terminal reply, so there is no terminal
+/// fallback here; bracketed paste covers remote sessions instead.
+pub fn paste() -> io::Result<String> {
+    paste_commands()
+        .iter()
+        .find_map(|(command, args)| read_from(command, args).ok())
+        .ok_or_else(|| io::Error::other("no clipboard utility available"))
+}
+
+fn paste_commands() -> &'static [(&'static str, &'static [&'static str])] {
+    if cfg!(target_os = "macos") {
+        &[("pbpaste", &[])]
+    } else if cfg!(target_os = "windows") {
+        &[("powershell", &["-NoProfile", "-Command", "Get-Clipboard"])]
+    } else {
+        &[
+            ("wl-paste", &["--no-newline"]),
+            ("xclip", &["-selection", "clipboard", "-o"]),
+            ("xsel", &["-b", "-o"]),
+        ]
+    }
+}
+
+fn read_from(command: &str, args: &[&str]) -> io::Result<String> {
+    let output = Command::new(command)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!("{command} failed")));
+    }
+    String::from_utf8(output.stdout).map_err(io::Error::other)
 }
 
 /// Writes `text` to the terminal clipboard using `OSC 52 ; c ; <base64> BEL`.

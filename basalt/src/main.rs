@@ -61,11 +61,23 @@ fn main() -> Result<(), Error> {
     };
 
     let terminal = ratatui::init();
+    let _ = execute!(
+        std::io::stdout(),
+        crossterm::event::EnableMouseCapture,
+        crossterm::event::EnableBracketedPaste
+    );
 
     // Only a main-thread panic restores the terminal; other threads catch theirs.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if std::thread::current().name() == Some("main") {
+            // A shell left in mouse-reporting mode prints escape codes on every
+            // click, so undo it before the default hook restores the rest.
+            let _ = execute!(
+                std::io::stdout(),
+                crossterm::event::DisableMouseCapture,
+                crossterm::event::DisableBracketedPaste
+            );
             default_hook(info);
         } else {
             tracing::error!("background thread panicked: {info}");
@@ -84,7 +96,12 @@ fn main() -> Result<(), Error> {
         picker,
     });
 
-    let _ = execute!(std::io::stdout(), SetCursorStyle::DefaultUserShape);
+    let _ = execute!(
+        std::io::stdout(),
+        SetCursorStyle::DefaultUserShape,
+        crossterm::event::DisableMouseCapture,
+        crossterm::event::DisableBracketedPaste
+    );
     ratatui::restore();
 
     result?;

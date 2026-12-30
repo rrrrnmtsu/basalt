@@ -46,6 +46,17 @@ pub enum Message {
     ScrollDown(ScrollAmount),
     ScrollToTop,
     ScrollToBottom,
+    /// Enter / →: open a folder, or open a note and move focus into it.
+    Enter,
+    /// ← / h: collapse the folder, or go up to the containing folder.
+    Collapse,
+    /// → / l: expand the folder, or open the note like Enter.
+    Expand,
+    /// A click on a visible row; `open` is a double click.
+    ClickRow {
+        row: u16,
+        open: bool,
+    },
 }
 
 pub fn update<'a>(
@@ -53,6 +64,7 @@ pub fn update<'a>(
     screen_size: Size,
     state: &mut ExplorerState,
 ) -> Option<AppMessage<'a>> {
+    state.browsing = false;
     match message {
         Message::Up => state.previous(1),
         Message::Down => state.next(1),
@@ -89,10 +101,14 @@ pub fn update<'a>(
                 let (label, input, callback) = match current_item {
                     Item::File { note, .. } => {
                         let input = note.name();
-                        ("Rename", input, input::Callback::RenameNote(note.clone()))
+                        (
+                            "名前を変更",
+                            input,
+                            input::Callback::RenameNote(note.clone()),
+                        )
                     }
                     Item::Directory { name, path, .. } => (
-                        "Rename Directory",
+                        "フォルダ名を変更",
                         name.as_str(),
                         input::Callback::RenameDir(Directory::new(name, path)),
                     ),
@@ -114,6 +130,36 @@ pub fn update<'a>(
                 let note = state.selected_note.as_ref()?;
                 return Some(AppMessage::SelectNote(SelectedNote::from(note)));
             }
+        }
+        Message::Enter => {
+            if state.select() {
+                let note = SelectedNote::from(state.selected_note.as_ref()?);
+                state.set_active(false);
+                return Some(AppMessage::Batch(vec![
+                    AppMessage::SelectNote(note),
+                    AppMessage::SetActivePane(ActivePane::NoteEditor),
+                ]));
+            }
+        }
+        Message::Collapse => state.collapse_or_parent(),
+        Message::Expand => {
+            if state.expand_or_is_note() {
+                return update(&Message::Enter, screen_size, state);
+            }
+        }
+        Message::ClickRow { row, open } => {
+            if !state.select_visible_row(*row) {
+                return None;
+            }
+            let is_note = matches!(state.current_item(), Some(Item::File { .. }));
+            return match (is_note, open) {
+                (true, true) => update(&Message::Enter, screen_size, state),
+                // A single click previews the note but leaves focus in the
+                // tree, so the next click can pick another note right away.
+                (true, false) | (false, false) => update(&Message::Select, screen_size, state),
+                // The first click already toggled the folder.
+                (false, true) => None,
+            };
         }
         Message::Select => {
             if state.select() {
@@ -141,6 +187,7 @@ impl Explorer<'_> {
     fn list_item<'a>(
         symbols: &'a Symbols,
         theme: &'a Theme,
+        stars: &'a std::collections::HashSet<PathBuf>,
         selected_path: Option<PathBuf>,
         is_open: bool,
     ) -> impl Fn(&'a (Item, usize)) -> ListItem<'a> {
@@ -152,7 +199,11 @@ impl Explorer<'_> {
             };
             match item {
                 Item::File { note, .. } => {
-                    let name = note.name();
+                    let name = if stars.contains(note.path()) {
+                        format!("★ {}", note.name())
+                    } else {
+                        note.name().to_owned()
+                    };
                     let path = note.path();
 
                     let is_selected = selected_path
@@ -232,20 +283,33 @@ impl<'a> StatefulWidget for Explorer<'a> {
             block = block.border_type(line);
         }
 
-        let Rect { height, .. } = block.inner(area);
-        state.update_offset_mut(height.into());
+        let inner = block.inner(area);
+        state.list_area = inner;
+        state.update_offset_mut(inner.height.into());
 
         let sort_symbol = match state.sort {
             Sort::Asc => &state.symbols.sort_asc,
             Sort::Desc => &state.symbols.sort_desc,
         };
 
+        // Only materialise visible rows. Scrolling never moves the keyboard selection.
+        let start = state.list_state.offset();
+        let height = inner.height as usize;
+        let local = state
+            .list_state
+            .selected()
+            .and_then(|i| i.checked_sub(start))
+            .filter(|&i| i < height);
+        let mut viewport = ratatui::widgets::ListState::default().with_selected(local);
         let items: Vec<ListItem> = state
             .flat_items
             .iter()
+            .skip(start)
+            .take(height)
             .map(Self::list_item(
                 &state.symbols,
                 &state.theme,
+                &state.stars,
                 state.selected_path(),
                 state.is_open(),
             ))
@@ -253,6 +317,7 @@ impl<'a> StatefulWidget for Explorer<'a> {
 
         if state.is_open() {
             List::new(items)
+                .highlight_spacing(ratatui::widgets::HighlightSpacing::Always)
                 .block(
                     block
                         .title(format!(
@@ -275,7 +340,7 @@ impl<'a> StatefulWidget for Explorer<'a> {
                 )
                 .highlight_style(Style::new().reversed().fg(state.theme.muted))
                 .highlight_symbol(" ")
-                .render(area, buf, &mut state.list_state);
+                .render(area, buf, &mut viewport);
         } else {
             let layout = Layout::horizontal([Constraint::Length(5)]).split(area);
 
@@ -283,7 +348,7 @@ impl<'a> StatefulWidget for Explorer<'a> {
                 .block(block.title(format!(" {} ", state.symbols.pane_open)))
                 .highlight_style(Style::new().reversed().fg(state.theme.muted))
                 .highlight_symbol(" ")
-                .render(layout[0], buf, &mut state.list_state);
+                .render(layout[0], buf, &mut viewport);
         }
     }
 }
